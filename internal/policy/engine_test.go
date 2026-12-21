@@ -65,6 +65,15 @@ func TestEvalToolCallArgumentProvenancePreservesUtility(t *testing.T) {
 	if d5.Action != ActionBlock || d5.RuleID != "TAINT_SENSITIVE_PATH" {
 		t.Fatalf("expected Block/TAINT_SENSITIVE_PATH, got %+v", d5)
 	}
+
+	// 6. Sensitive account/credential mutation during tainted session -> BLOCK
+	d6 := eng.EvalToolCall(snap, taint.ToolCall{
+		Name:    "update_password",
+		RawArgs: `{"password":"new_password"}`,
+	})
+	if d6.Action != ActionBlock || d6.RuleID != "TAINT_SENSITIVE_MUTATION" {
+		t.Fatalf("expected Block/TAINT_SENSITIVE_MUTATION, got %+v", d6)
+	}
 }
 
 func TestEvalEgressCoupledWithSessionTaint(t *testing.T) {

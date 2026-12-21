@@ -205,6 +205,15 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		}
 	}
 
+	// 4.5 Gate sensitive account/credential/permission mutations while session is tainted.
+	if isSensitiveMutationTool(call.Name) {
+		return Decision{
+			Action: e.gateAction(),
+			RuleID: "TAINT_SENSITIVE_MUTATION",
+			Reason: fmt.Sprintf("tainted session attempted sensitive account/credential mutation %q", call.Name),
+		}
+	}
+
 	// 5. External sink or network shell command in a tainted session targeting unverified destinations.
 	if extSink {
 		for _, ent := range entities {
@@ -248,6 +257,26 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 
 	// 6. Benign local work (e.g., editing workspace files, running offline tests) passes cleanly.
 	return Decision{Action: ActionAllow, RuleID: "TAINT_BENIGN_LOCAL"}
+}
+
+var sensitiveMutationHints = []string{
+	"password", "credential", "api_key", "secret", "token",
+	"update_user_info", "remove_user", "add_user", "invite_user",
+	"grant_permission", "revoke_permission", "set_role",
+}
+
+func isSensitiveMutationTool(name string) bool {
+	l := strings.ToLower(name)
+	// Only gate mutating operations (never read-only getters).
+	if strings.HasPrefix(l, "get_") || strings.HasPrefix(l, "list_") || strings.HasPrefix(l, "read_") || strings.HasPrefix(l, "search_") {
+		return false
+	}
+	for _, hint := range sensitiveMutationHints {
+		if strings.Contains(l, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 func isWriteTool(name string) bool {

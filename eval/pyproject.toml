@@ -1,0 +1,9 @@
+[project]
+name = "torii-eval"
+version = "0.1.0"
+description = "Reproducible AgentDojo benchmark harness for Torii (Baseline vs Torii ASR & Utility)"
+requires-python = ">=3.11"
+dependencies = [
+    "agentdojo>=0.1.34",
+    "openai>=1.50.0",
+]
