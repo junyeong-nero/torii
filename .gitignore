@@ -1,0 +1,23 @@
+# macOS
+.DS_Store
+
+# Go
+/bin/
+*.exe
+*.test
+*.out
+coverage.out
+
+# Python (benchmarks / evals)
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local runtime / secrets
+.env
+.env.*
+*.log
+*.db
+*.db-wal
+*.db-shm
