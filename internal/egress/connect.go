@@ -23,6 +23,7 @@ type ConnectProxy struct {
 	Broker    approval.Broker
 	SessionID string
 	Logger    *log.Logger
+	Verbose   bool
 	Dial      func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
@@ -67,17 +68,28 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.reject(w, target, decision)
 		return
 	case policy.ActionAsk:
-		approved, err := p.Broker.Approve(r.Context(), approval.Request{
-			Kind:   "egress",
-			Target: target,
-			RuleID: decision.RuleID,
-			Reason: decision.Reason,
+		choice, err := p.Broker.Approve(r.Context(), approval.Request{
+			Kind:       "egress",
+			Target:     target,
+			RuleID:     decision.RuleID,
+			Reason:     decision.Reason,
+			Entity:     decision.Entity,
+			SourceTool: decision.SourceTool,
 		})
-		if err != nil || !approved {
+		if err != nil || !choice.Allowed() {
+			if choice == approval.DecisionDenySession && decision.Entity != "" {
+				sess.DenyEntity(decision.Entity)
+			}
 			p.reject(w, target, decision)
 			return
 		}
-		sess.ApproveHost(target)
+		if choice == approval.DecisionAllowSession {
+			sess.ApproveHost(target)
+		}
+	}
+
+	if p.Verbose {
+		p.Logger.Printf("[torii egress] ALLOW %s (%s)", target, decision.RuleID)
 	}
 
 	if r.Method == http.MethodConnect {

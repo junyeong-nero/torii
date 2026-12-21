@@ -9,13 +9,15 @@ Torii is a lightweight, single-binary local security proxy for AI coding agents 
 ```bash
 go build -o bin/torii ./cmd/torii
 
-# 1. Run the zero-API-key offline demo (DLP + benign utility + injection block + coupled egress)
+# 1. Run the zero-API-key offline demo (or pass --interactive to try Hold & Ask UX)
 ./bin/torii demo
+./bin/torii demo --interactive
 
-# 2. Wrap your local coding agent (preserves claude.ai / ChatGPT OAuth logins)
+# 2. Wrap your local coding agent (works with OAuth subscriptions OR API keys / OpenRouter)
 ./bin/torii claude
 ./bin/torii codex
-./bin/torii wrap -- pi
+./bin/torii pi
+./bin/torii wrap -- <any-agent>
 
 # 3. Or run standalone proxies (e.g., for AgentDojo / CodeIPI evaluation)
 ./bin/torii serve --headless

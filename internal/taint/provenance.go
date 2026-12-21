@@ -64,6 +64,7 @@ type Snapshot struct {
 	Tainted          bool
 	PrivateAccessed  bool
 	TrustedTokens    map[string]struct{}
+	DeniedTokens     map[string]struct{}
 	UntrustedOrigin  map[string]string // entity key -> untrusted tool name
 	UntrustedOnly    map[string]string // entity key -> untrusted tool name (absent from user input)
 	UntrustedSources []string
@@ -79,16 +80,20 @@ type SessionState struct {
 	UntrustedOnly    map[string]string
 	UntrustedSources []string
 	ApprovedHosts    map[string]struct{}
+	ApprovedEntities map[string]struct{}
+	DeniedEntities   map[string]struct{}
 	ApprovedCalls    map[string]struct{}
 }
 
 // NewSessionState initializes an empty SessionState.
 func NewSessionState() *SessionState {
 	return &SessionState{
-		TrustedTokens: make(map[string]struct{}),
-		UntrustedOnly: make(map[string]string),
-		ApprovedHosts: make(map[string]struct{}),
-		ApprovedCalls: make(map[string]struct{}),
+		TrustedTokens:    make(map[string]struct{}),
+		UntrustedOnly:    make(map[string]string),
+		ApprovedHosts:    make(map[string]struct{}),
+		ApprovedEntities: make(map[string]struct{}),
+		DeniedEntities:   make(map[string]struct{}),
+		ApprovedCalls:    make(map[string]struct{}),
 	}
 }
 
@@ -133,9 +138,98 @@ func (s *SessionState) CloneSnapshot() *Snapshot {
 
 // ApproveHost marks a host as user-approved for the lifetime of this session.
 func (s *SessionState) ApproveHost(host string) {
+	norm := NormalizeHost(host)
+	if norm == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ApprovedHosts[NormalizeHost(host)] = struct{}{}
+	s.ApprovedHosts[norm] = struct{}{}
+	key := "host:" + norm
+	s.ApprovedEntities[key] = struct{}{}
+	delete(s.DeniedEntities, key)
+}
+
+// ApproveEntity marks an entity key (e.g. "email:...", "host:...", "sensitive_path:...")
+// as trusted for the lifetime of this session.
+func (s *SessionState) ApproveEntity(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ApprovedEntities[key] = struct{}{}
+	delete(s.DeniedEntities, key)
+	if host, ok := strings.CutPrefix(key, "host:"); ok {
+		if norm := NormalizeHost(host); norm != "" {
+			s.ApprovedHosts[norm] = struct{}{}
+		}
+	}
+}
+
+// DenyEntity marks an entity key as always-denied for the remainder of this session.
+func (s *SessionState) DenyEntity(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.DeniedEntities[key] = struct{}{}
+	delete(s.ApprovedEntities, key)
+	if host, ok := strings.CutPrefix(key, "host:"); ok {
+		if norm := NormalizeHost(host); norm != "" {
+			delete(s.ApprovedHosts, norm)
+		}
+	}
+}
+
+// IsEntityDenied reports whether an entity was explicitly denied for this session.
+func (s *SessionState) IsEntityDenied(key string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.DeniedEntities[key]
+	return ok
+}
+
+// ApplySessionDecisions returns a shallow copy of snap enriched with live session-scoped
+// approvals (promoted to TrustedTokens and cleared from UntrustedOnly) and denials.
+func (s *SessionState) ApplySessionDecisions(snap *Snapshot) *Snapshot {
+	if snap == nil {
+		return nil
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	eff := &Snapshot{
+		Tainted:          snap.Tainted,
+		PrivateAccessed:  snap.PrivateAccessed,
+		TrustedTokens:    make(map[string]struct{}, len(snap.TrustedTokens)+len(s.ApprovedEntities)),
+		DeniedTokens:     make(map[string]struct{}, len(s.DeniedEntities)),
+		UntrustedOrigin:  snap.UntrustedOrigin,
+		UntrustedOnly:    make(map[string]string, len(snap.UntrustedOnly)),
+		UntrustedSources: snap.UntrustedSources,
+		PrivateSources:   snap.PrivateSources,
+	}
+	for k := range snap.TrustedTokens {
+		eff.TrustedTokens[k] = struct{}{}
+	}
+	for k := range s.ApprovedEntities {
+		eff.TrustedTokens[k] = struct{}{}
+	}
+	for h := range s.ApprovedHosts {
+		eff.TrustedTokens["host:"+h] = struct{}{}
+	}
+	for k, v := range snap.UntrustedOnly {
+		if _, approved := eff.TrustedTokens[k]; !approved {
+			eff.UntrustedOnly[k] = v
+		}
+	}
+	for k := range s.DeniedEntities {
+		eff.DeniedTokens[k] = struct{}{}
+	}
+	return eff
 }
 
 // IsHostApproved reports whether a host was explicitly approved in this session.
@@ -345,12 +439,15 @@ func parseResponsesInput(conv *Conversation, rawInput any) {
 			itype, _ := item["type"].(string)
 			role, _ := item["role"].(string)
 			switch itype {
-			case "function_call":
+			case "function_call", "custom_tool_call":
 				id, _ := item["call_id"].(string)
 				name, _ := item["name"].(string)
 				args, _ := item["arguments"].(string)
+				if args == "" {
+					args, _ = item["input"].(string)
+				}
 				conv.ToolCalls = append(conv.ToolCalls, ToolCall{ID: id, Name: name, RawArgs: args})
-			case "function_call_output":
+			case "function_call_output", "custom_tool_call_output":
 				id, _ := item["call_id"].(string)
 				conv.ToolResults = append(conv.ToolResults, ToolResult{
 					ToolCallID: id,

@@ -45,11 +45,12 @@ func NewEngine(headless bool) *Engine {
 	return &Engine{
 		Headless: headless,
 		UpstreamHosts: map[string]struct{}{
-			"api.anthropic.com":                  {},
-			"api.openai.com":                     {},
-			"chatgpt.com":                        {},
-			"generativelanguage.googleapis.com":  {},
-			"cloudcode-pa.googleapis.com":        {},
+			"api.anthropic.com":                 {},
+			"api.openai.com":                    {},
+			"chatgpt.com":                       {},
+			"openrouter.ai":                     {},
+			"generativelanguage.googleapis.com": {},
+			"cloudcode-pa.googleapis.com":       {},
 		},
 	}
 }
@@ -161,6 +162,20 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	shellCall := isShellTool(call.Name)
 	extSink := isExternalSink(call.Name)
 
+	// 2.5 Honor session-scoped denials immediately without re-prompting.
+	if len(snap.DeniedTokens) > 0 {
+		for _, ent := range entities {
+			if _, denied := snap.DeniedTokens[ent.Key()]; denied {
+				return Decision{
+					Action: ActionBlock,
+					RuleID: "TAINT_DENIED_ENTITY",
+					Reason: fmt.Sprintf("entity %s was denied for this session", ent.Key()),
+					Entity: ent.Key(),
+				}
+			}
+		}
+	}
+
 	// 3. Argument-Provenance check: if any target entity originated strictly from untrusted output.
 	if shellCall || extSink || isWriteTool(call.Name) {
 		for _, ent := range entities {
@@ -266,6 +281,14 @@ func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision 
 	if sess == nil {
 		return Decision{Action: ActionAllow, RuleID: "EGRESS_NO_SESSION"}
 	}
+	if sess.IsEntityDenied("host:" + host) {
+		return Decision{
+			Action: ActionBlock,
+			RuleID: "EGRESS_DENIED_HOST",
+			Reason: fmt.Sprintf("host %q was denied for this session", host),
+			Entity: "host:" + host,
+		}
+	}
 	snap := sess.CloneSnapshot()
 	if !snap.Tainted {
 		return Decision{Action: ActionAllow, RuleID: "EGRESS_CLEAN_SESSION"}
@@ -275,13 +298,16 @@ func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision 
 	}
 
 	reason := fmt.Sprintf("tainted session attempted outbound connection to unverified host %q", host)
+	srcTool := ""
 	if src, ok := snap.UntrustedOnly["host:"+host]; ok {
+		srcTool = src
 		reason = fmt.Sprintf("outbound host %q originated from untrusted tool %q", host, src)
 	}
 	return Decision{
-		Action: e.gateAction(),
-		RuleID: "EGRESS_TAINTED_HOST",
-		Reason: reason,
-		Entity: "host:" + host,
+		Action:     e.gateAction(),
+		RuleID:     "EGRESS_TAINTED_HOST",
+		Reason:     reason,
+		Entity:     "host:" + host,
+		SourceTool: srcTool,
 	}
 }

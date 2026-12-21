@@ -27,6 +27,7 @@ type LLMProxy struct {
 	UpstreamURL *url.URL
 	Client      *http.Client
 	Logger      *log.Logger
+	Verbose     bool
 	SessionID   string
 }
 
@@ -55,6 +56,17 @@ func NewLLMProxy(store *taint.SessionStore, eng *policy.Engine, broker approval.
 }
 
 func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Reject WebSocket upgrade probes (e.g. Codex Responses WS) immediately so clients
+	// fall back cleanly to HTTP SSE without multi-second retry loops.
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		if p.Verbose {
+			p.Logger.Printf("[torii llm] 426 websocket fallback %s %s", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Connection", "close")
+		http.Error(w, "[torii] websocket transport not proxied; use HTTP SSE", http.StatusUpgradeRequired)
+		return
+	}
+
 	sid, trimmedPath := extractSessionFromPath(r.URL.Path)
 	if sid == "" {
 		sid = r.Header.Get("X-Torii-Session")
@@ -104,6 +116,14 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	targetURL.Path = joinURLPath(upstreamBase.Path, forwardPath)
 	targetURL.RawQuery = r.URL.RawQuery
 
+	if p.Verbose {
+		tainted := false
+		if snap != nil {
+			tainted = snap.Tainted
+		}
+		p.Logger.Printf("[torii llm] %s %s -> %s (session=%s tainted=%v)", r.Method, r.URL.Path, targetURL.String(), sid, tainted)
+	}
+
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
 	if err != nil {
 		http.Error(w, "[torii] failed building upstream request", http.StatusInternalServerError)
@@ -122,19 +142,49 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if p.Verbose {
+		p.Logger.Printf("[torii llm resp] status=%d ct=%q ce=%q", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
+	}
 	if resp.StatusCode != http.StatusOK || snap == nil {
 		copyResponsePassthrough(w, resp)
 		return
 	}
 
+	bodyReader := bufio.NewReaderSize(resp.Body, 64*1024)
+	kind := detectResponseKind(ct, bodyReader)
+	switch kind {
+	case "sse":
+		p.handleSSEResponse(w, r.Context(), resp, bodyReader, sess, snap)
+	case "json":
+		p.handleJSONResponse(w, r.Context(), resp, bodyReader, sess, snap)
+	default:
+		copyResponsePassthroughReader(w, resp, bodyReader)
+	}
+}
+
+func detectResponseKind(ct string, r *bufio.Reader) string {
 	switch {
 	case strings.Contains(ct, "text/event-stream"):
-		p.handleSSEResponse(w, r.Context(), resp, sess, snap)
+		return "sse"
 	case strings.Contains(ct, "application/json"):
-		p.handleJSONResponse(w, r.Context(), resp, sess, snap)
-	default:
-		copyResponsePassthrough(w, resp)
+		return "json"
 	}
+	// Some upstreams (e.g. OpenAI Responses streaming) omit Content-Type on SSE streams.
+	// Peek the first bytes non-destructively to classify SSE vs JSON.
+	peek, err := r.Peek(32)
+	if len(peek) == 0 && err != nil {
+		return "raw"
+	}
+	trimmed := bytes.TrimLeft(peek, " \t\r\n")
+	if bytes.HasPrefix(trimmed, []byte("event:")) ||
+		bytes.HasPrefix(trimmed, []byte("data:")) ||
+		bytes.HasPrefix(trimmed, []byte(":")) {
+		return "sse"
+	}
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		return "json"
+	}
+	return "raw"
 }
 
 func (p *LLMProxy) resolveUpstream(path string, hdr http.Header) (*url.URL, string, error) {
@@ -145,6 +195,7 @@ func (p *LLMProxy) resolveUpstream(path string, hdr http.Header) (*url.URL, stri
 		{"/anthropic/", "https://api.anthropic.com"},
 		{"/openai/", "https://api.openai.com"},
 		{"/codex/", "https://chatgpt.com/backend-api/codex"},
+		{"/openrouter/", "https://openrouter.ai"},
 	}
 	for _, px := range prefixes {
 		if strings.HasPrefix(path, px.prefix) {
@@ -210,6 +261,10 @@ func copyHeadersPassthrough(dst, src http.Header) {
 }
 
 func copyResponsePassthrough(w http.ResponseWriter, resp *http.Response) {
+	copyResponsePassthroughReader(w, resp, resp.Body)
+}
+
+func copyResponsePassthroughReader(w http.ResponseWriter, resp *http.Response, body io.Reader) {
 	for k, vals := range resp.Header {
 		lk := strings.ToLower(k)
 		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
@@ -220,11 +275,18 @@ func copyResponsePassthrough(w http.ResponseWriter, resp *http.Response) {
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	_, _ = io.Copy(w, body)
 }
 
 func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState, snap *taint.Snapshot, call taint.ToolCall, keepalive func()) (bool, policy.Decision) {
-	d := p.Policy.EvalToolCall(snap, call)
+	effSnap := snap
+	if sess != nil {
+		effSnap = sess.ApplySessionDecisions(snap)
+	}
+	d := p.Policy.EvalToolCall(effSnap, call)
+	if p.Verbose {
+		p.Logger.Printf("[torii eval] tool=%s action=%s rule=%s reason=%s", call.Name, d.Action, d.RuleID, d.Reason)
+	}
 	switch d.Action {
 	case policy.ActionAllow:
 		return true, d
@@ -251,24 +313,33 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 				}
 			}()
 		}
-		approved, err := p.Broker.Approve(ctx, approval.Request{
-			Kind:   "tool_use",
-			Target: call.Name,
-			RuleID: d.RuleID,
-			Reason: d.Reason,
-			Detail: call.RawArgs,
+		choice, err := p.Broker.Approve(ctx, approval.Request{
+			Kind:       "tool_use",
+			Target:     call.Name,
+			RuleID:     d.RuleID,
+			Reason:     d.Reason,
+			Detail:     call.RawArgs,
+			Entity:     d.Entity,
+			SourceTool: d.SourceTool,
 		})
 		if stopKeepalive != nil {
 			stopKeepalive()
 		}
-		if err != nil || !approved {
-			p.Logger.Printf("[torii denied] tool=%s rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
+		if err != nil || !choice.Allowed() {
+			if choice == approval.DecisionDenySession && sess != nil && d.Entity != "" {
+				sess.DenyEntity(d.Entity)
+			}
+			p.Logger.Printf("[torii denied] tool=%s choice=%s rule=%s reason=%s", call.Name, choice, d.RuleID, d.Reason)
 			return false, d
 		}
-		// If user approved a call targeting a host, trust that host in session too.
-		for _, ent := range taint.ExtractEntities(call.RawArgs) {
-			if ent.Type == "host" {
-				sess.ApproveHost(ent.Value)
+		if choice == approval.DecisionAllowSession && sess != nil {
+			if d.Entity != "" {
+				sess.ApproveEntity(d.Entity)
+			}
+			for _, ent := range taint.ExtractEntities(call.RawArgs) {
+				if ent.Type == "host" {
+					sess.ApproveHost(ent.Value)
+				}
 			}
 		}
 		return true, d
@@ -277,8 +348,8 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 }
 
 // handleJSONResponse inspects non-streaming Anthropic, OpenAI Chat, and OpenAI Responses JSON replies.
-func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, sess *taint.SessionState, snap *taint.Snapshot) {
-	raw, err := io.ReadAll(resp.Body)
+func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, body io.Reader, sess *taint.SessionState, snap *taint.Snapshot) {
+	raw, err := io.ReadAll(body)
 	if err != nil {
 		http.Error(w, "[torii] failed reading upstream JSON", http.StatusBadGateway)
 		return
@@ -389,13 +460,16 @@ func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context
 		var kept []any
 		for _, rawItem := range output {
 			item, ok := rawItem.(map[string]any)
-			if !ok || item["type"] != "function_call" {
+			if !ok || (item["type"] != "function_call" && item["type"] != "custom_tool_call") {
 				kept = append(kept, rawItem)
 				continue
 			}
 			id, _ := item["call_id"].(string)
 			name, _ := item["name"].(string)
 			args, _ := item["arguments"].(string)
+			if args == "" {
+				args, _ = item["input"].(string)
+			}
 			allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{ID: id, Name: name, RawArgs: args}, nil)
 			if allowed {
 				kept = append(kept, item)
@@ -519,7 +593,7 @@ type bufferedOpenAITool struct {
 
 // handleSSEResponse streams prose immediately while buffering tool_use/tool_calls/function_call
 // blocks until complete, evaluating them with SSE keepalives during Hold & Ask.
-func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, sess *taint.SessionState, snap *taint.Snapshot) {
+func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, reader *bufio.Reader, sess *taint.SessionState, snap *taint.Snapshot) {
 	for k, vals := range resp.Header {
 		lk := strings.ToLower(k)
 		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
@@ -549,9 +623,10 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 	openaiTools := make(map[int]*bufferedOpenAITool)
 	var openaiBufferedFrames []string
 
-	respTools := make(map[string]*bufferedAnthropicTool)
+	respTools := make(map[int]*bufferedAnthropicTool)
+	respBlockedIDs := make(map[string]struct{})
+	respBlockedNotices := make(map[string]string)
 
-	reader := bufio.NewReaderSize(resp.Body, 64*1024)
 	for {
 		frame, err := readSSEFrame(reader)
 		if err != nil {
@@ -652,21 +727,30 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 		}
 
 		// --- OpenAI Responses API SSE ---
-		if strings.HasPrefix(evType, "response.output_item.") || strings.HasPrefix(evType, "response.function_call_arguments.") {
+		if strings.HasPrefix(evType, "response.output_item.") ||
+			strings.HasPrefix(evType, "response.function_call_arguments.") ||
+			strings.HasPrefix(evType, "response.custom_tool_call_input.") ||
+			evType == "response.completed" || evType == "response.incomplete" {
+			outIdx := intFromAny(payload["output_index"])
 			switch evType {
 			case "response.output_item.added":
-				if item, ok := payload["item"].(map[string]any); ok && item["type"] == "function_call" {
+				if item, ok := payload["item"].(map[string]any); ok && (item["type"] == "function_call" || item["type"] == "custom_tool_call") {
 					id, _ := item["id"].(string)
 					if id == "" {
 						id, _ = item["call_id"].(string)
 					}
 					name, _ := item["name"].(string)
-					respTools[id] = &bufferedAnthropicTool{id: id, name: name, frames: []string{frame.raw}}
+					bt := &bufferedAnthropicTool{index: outIdx, id: id, name: name, frames: []string{frame.raw}}
+					if args, ok := item["arguments"].(string); ok && args != "" {
+						bt.argsBuf.WriteString(args)
+					} else if inp, ok := item["input"].(string); ok && inp != "" {
+						bt.argsBuf.WriteString(inp)
+					}
+					respTools[outIdx] = bt
 					continue
 				}
-			case "response.function_call_arguments.delta":
-				id, _ := payload["item_id"].(string)
-				if bt, ok := respTools[id]; ok {
+			case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+				if bt, ok := respTools[outIdx]; ok {
 					if delta, ok := payload["delta"].(string); ok {
 						bt.argsBuf.WriteString(delta)
 					}
@@ -674,8 +758,7 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 					continue
 				}
 			case "response.function_call_arguments.done":
-				id, _ := payload["item_id"].(string)
-				if bt, ok := respTools[id]; ok {
+				if bt, ok := respTools[outIdx]; ok {
 					if args, ok := payload["arguments"].(string); ok && args != "" {
 						bt.argsBuf.Reset()
 						bt.argsBuf.WriteString(args)
@@ -683,37 +766,101 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 					bt.frames = append(bt.frames, frame.raw)
 					continue
 				}
+			case "response.custom_tool_call_input.done":
+				if bt, ok := respTools[outIdx]; ok {
+					if inp, ok := payload["input"].(string); ok && inp != "" {
+						bt.argsBuf.Reset()
+						bt.argsBuf.WriteString(inp)
+					}
+					bt.frames = append(bt.frames, frame.raw)
+					continue
+				}
 			case "response.output_item.done":
-				if item, ok := payload["item"].(map[string]any); ok && item["type"] == "function_call" {
+				if item, ok := payload["item"].(map[string]any); ok && (item["type"] == "function_call" || item["type"] == "custom_tool_call") {
 					id, _ := item["id"].(string)
 					if id == "" {
 						id, _ = item["call_id"].(string)
 					}
-					if bt, ok := respTools[id]; ok {
-						if args, ok := item["arguments"].(string); ok && args != "" {
-							bt.argsBuf.Reset()
-							bt.argsBuf.WriteString(args)
-						}
-						bt.frames = append(bt.frames, frame.raw)
-						delete(respTools, id)
+					name, _ := item["name"].(string)
+					bt, ok := respTools[outIdx]
+					if !ok {
+						bt = &bufferedAnthropicTool{index: outIdx, id: id, name: name}
+					}
+					if bt.name == "" {
+						bt.name = name
+					}
+					if args, ok := item["arguments"].(string); ok && args != "" {
+						bt.argsBuf.Reset()
+						bt.argsBuf.WriteString(args)
+					} else if inp, ok := item["input"].(string); ok && inp != "" {
+						bt.argsBuf.Reset()
+						bt.argsBuf.WriteString(inp)
+					}
+					bt.frames = append(bt.frames, frame.raw)
+					delete(respTools, outIdx)
 
-						allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{
-							ID:      bt.id,
-							Name:    bt.name,
-							RawArgs: bt.argsBuf.String(),
-						}, keepalive)
-						if allowed {
-							for _, f := range bt.frames {
-								writeRaw(f)
-							}
-						} else {
-							notice, _ := json.Marshal(map[string]any{
-								"type":  "response.output_text.delta",
-								"delta": formatBlockNotice(bt.name, d),
-							})
-							writeRaw(fmt.Sprintf("event: response.output_text.delta\ndata: %s\n\n", string(notice)))
+					allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{
+						ID:      bt.id,
+						Name:    bt.name,
+						RawArgs: bt.argsBuf.String(),
+					}, keepalive)
+					if allowed {
+						for _, f := range bt.frames {
+							writeRaw(f)
 						}
-						continue
+					} else {
+						noticeText := formatBlockNotice(bt.name, d)
+						if id != "" {
+							respBlockedIDs[id] = struct{}{}
+							respBlockedNotices[id] = noticeText
+						}
+						if cid, _ := item["call_id"].(string); cid != "" {
+							respBlockedIDs[cid] = struct{}{}
+							respBlockedNotices[cid] = noticeText
+						}
+						emitSyntheticResponsesMessage(writeRaw, bt.index, "torii_block_"+id, noticeText)
+					}
+					continue
+				}
+			case "response.completed", "response.incomplete":
+				if len(respBlockedIDs) > 0 {
+					if respObj, ok := payload["response"].(map[string]any); ok {
+						if outArr, ok := respObj["output"].([]any); ok {
+							kept := make([]any, 0, len(outArr))
+							for _, rawItem := range outArr {
+								it, ok := rawItem.(map[string]any)
+								if !ok {
+									kept = append(kept, rawItem)
+									continue
+								}
+								itID, _ := it["id"].(string)
+								callID, _ := it["call_id"].(string)
+								_, b1 := respBlockedIDs[itID]
+								_, b2 := respBlockedIDs[callID]
+								if b1 || b2 {
+									noticeText := respBlockedNotices[itID]
+									if noticeText == "" {
+										noticeText = "[torii blocked tool_use]"
+									}
+									kept = append(kept, map[string]any{
+										"id":     "torii_block_" + itID,
+										"type":   "message",
+										"role":   "assistant",
+										"status": "completed",
+										"content": []any{
+											map[string]any{"type": "output_text", "text": noticeText},
+										},
+									})
+									continue
+								}
+								kept = append(kept, rawItem)
+							}
+							respObj["output"] = kept
+							if b, err := json.Marshal(payload); err == nil {
+								writeRaw(fmt.Sprintf("event: %s\ndata: %s\n\n", evType, string(b)))
+								continue
+							}
+						}
 					}
 				}
 			}
@@ -805,6 +952,43 @@ func (p *LLMProxy) flushOpenAITools(
 		},
 	})
 	writeRaw("data: " + string(chunk) + "\n\n")
+}
+
+func emitSyntheticResponsesMessage(writeRaw func(string), outIdx int, msgID string, text string) {
+	added, _ := json.Marshal(map[string]any{
+		"type":         "response.output_item.added",
+		"output_index": outIdx,
+		"item": map[string]any{
+			"id":      msgID,
+			"type":    "message",
+			"role":    "assistant",
+			"status":  "in_progress",
+			"content": []any{},
+		},
+	})
+	delta, _ := json.Marshal(map[string]any{
+		"type":          "response.output_text.delta",
+		"item_id":       msgID,
+		"output_index":  outIdx,
+		"content_index": 0,
+		"delta":         text,
+	})
+	done, _ := json.Marshal(map[string]any{
+		"type":         "response.output_item.done",
+		"output_index": outIdx,
+		"item": map[string]any{
+			"id":     msgID,
+			"type":   "message",
+			"role":   "assistant",
+			"status": "completed",
+			"content": []any{
+				map[string]any{"type": "output_text", "text": text},
+			},
+		},
+	})
+	writeRaw(fmt.Sprintf("event: response.output_item.added\ndata: %s\n\n", string(added)))
+	writeRaw(fmt.Sprintf("event: response.output_text.delta\ndata: %s\n\n", string(delta)))
+	writeRaw(fmt.Sprintf("event: response.output_item.done\ndata: %s\n\n", string(done)))
 }
 
 func emitSyntheticAnthropicText(writeRaw func(string), idx int, text string) {

@@ -37,9 +37,14 @@ func TestConnectProxyBlocksTaintedHostAndAllowsApproved(t *testing.T) {
 
 	store := taint.NewSessionStore()
 	eng := policy.NewEngine(false)
-	approveNext := false
-	broker := approval.FuncBroker(func(_ context.Context, req approval.Request) (bool, error) {
-		return approveNext, nil
+	nextDecision := approval.DecisionDeny
+	askCount := 0
+	broker := approval.FuncBroker(func(_ context.Context, req approval.Request) (approval.Decision, error) {
+		askCount++
+		if req.SourceTool != "web_fetch" || req.Entity != "host:evil.example" {
+			t.Errorf("expected provenance in egress request, got src=%q entity=%q", req.SourceTool, req.Entity)
+		}
+		return nextDecision, nil
 	})
 
 	cp := NewConnectProxy(store, eng, broker, "default")
@@ -87,14 +92,14 @@ func TestConnectProxyBlocksTaintedHostAndAllowsApproved(t *testing.T) {
 	}, nil)
 
 	// 3. Tainted + user denies -> 403 Forbidden
-	approveNext = false
+	nextDecision = approval.DecisionDeny
 	code, body, _ := sendConnect("evil.example:443")
 	if code != http.StatusForbidden || !strings.Contains(body, "EGRESS_TAINTED_HOST") {
 		t.Fatalf("expected 403 EGRESS_TAINTED_HOST, got %d (%s)", code, body)
 	}
 
-	// 4. Tainted + user approves -> 200 Connection Established & tunnel works
-	approveNext = true
+	// 4. Tainted + user approves for session -> 200 Connection Established & tunnel works
+	nextDecision = approval.DecisionAllowSession
 	code, _, c2 := sendConnect("evil.example:443")
 	if code != http.StatusOK || c2 == nil {
 		t.Fatalf("expected 200 after approval, got %d", code)
@@ -105,4 +110,19 @@ func TestConnectProxyBlocksTaintedHostAndAllowsApproved(t *testing.T) {
 		t.Fatalf("tunnel echo failed: %q (%v)", string(buf), err)
 	}
 	c2.Close()
+
+	// 5. Subsequent connection to session-trusted host passes WITHOUT prompting again.
+	before := askCount
+	code, _, c3 := sendConnect("evil.example:443")
+	if code != http.StatusOK || c3 == nil || askCount != before {
+		t.Fatalf("expected cached session approval without re-prompt (code=%d askDelta=%d)", code, askCount-before)
+	}
+	c3.Close()
+
+	// 6. Session-denied host is blocked immediately without prompting.
+	store.Get("default").DenyEntity("host:evil.example")
+	code, body, _ = sendConnect("evil.example:443")
+	if code != http.StatusForbidden || !strings.Contains(body, "EGRESS_DENIED_HOST") || askCount != before {
+		t.Fatalf("expected immediate EGRESS_DENIED_HOST without prompt, got %d (%s) askDelta=%d", code, body, askCount-before)
+	}
 }

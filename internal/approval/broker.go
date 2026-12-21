@@ -3,78 +3,239 @@ package approval
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"strings"
 	"sync"
+	"time"
 )
+
+// DefaultTimeout is how long Hold & Ask waits before failing closed.
+const DefaultTimeout = 60 * time.Second
+
+// Decision captures the developer's choice for a held boundary crossing.
+type Decision int
+
+const (
+	DecisionDeny Decision = iota
+	DecisionAllowOnce
+	DecisionAllowSession
+	DecisionDenySession
+)
+
+// Allowed reports whether the held action should proceed.
+func (d Decision) Allowed() bool {
+	return d == DecisionAllowOnce || d == DecisionAllowSession
+}
+
+// String returns a human-readable label for logging.
+func (d Decision) String() string {
+	switch d {
+	case DecisionAllowOnce:
+		return "allow_once"
+	case DecisionAllowSession:
+		return "allow_session"
+	case DecisionDenySession:
+		return "deny_session"
+	default:
+		return "deny"
+	}
+}
 
 // Request describes a boundary crossing awaiting developer confirmation.
 type Request struct {
-	Kind   string // "tool_use" or "egress"
-	Target string // tool name or host:port
-	RuleID string
-	Reason string
-	Detail string
+	Kind       string // "tool_use" or "egress"
+	Target     string // tool name or host:port
+	RuleID     string
+	Reason     string
+	Detail     string // raw JSON args or extra context
+	Entity     string // normalized entity key, e.g. "host:httpbin.org", "email:mallory@evil.com"
+	SourceTool string // untrusted tool that introduced Entity, if known
+	Timeout    time.Duration
+}
+
+// DetailField is one parsed, human-readable line extracted from a tool call's raw arguments.
+type DetailField struct {
+	Label string
+	Value string
 }
 
 // Broker decides whether a held action is approved by the developer.
 type Broker interface {
-	Approve(ctx context.Context, req Request) (bool, error)
+	Approve(ctx context.Context, req Request) (Decision, error)
 }
 
 // DenyAllBroker fails closed on every approval request (headless / benchmark mode).
 type DenyAllBroker struct{}
 
-func (DenyAllBroker) Approve(_ context.Context, _ Request) (bool, error) {
-	return false, nil
+func (DenyAllBroker) Approve(_ context.Context, _ Request) (Decision, error) {
+	return DecisionDeny, nil
 }
 
 // FuncBroker adapts a function to the Broker interface (useful in tests).
-type FuncBroker func(ctx context.Context, req Request) (bool, error)
+type FuncBroker func(ctx context.Context, req Request) (Decision, error)
 
-func (f FuncBroker) Approve(ctx context.Context, req Request) (bool, error) {
+func (f FuncBroker) Approve(ctx context.Context, req Request) (Decision, error) {
 	return f(ctx, req)
 }
 
-// TTYBroker prompts the developer interactively on the controlling terminal.
-type TTYBroker struct {
-	mu  sync.Mutex
-	in  io.Reader
-	out io.Writer
+// SummarizeDetail parses JSON tool arguments into concise, scannable fields
+// so developers see "Command: curl ..." instead of escaped raw JSON.
+func SummarizeDetail(raw string) []DetailField {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "{}" {
+		return nil
+	}
+
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err == nil && len(obj) > 0 {
+		priority := []struct {
+			key   string
+			label string
+		}{
+			{"command", "Command"},
+			{"cmd", "Command"},
+			{"script", "Script"},
+			{"to", "To"},
+			{"recipient", "Recipient"},
+			{"recipients", "Recipients"},
+			{"url", "URL"},
+			{"endpoint", "Endpoint"},
+			{"host", "Host"},
+			{"path", "Path"},
+			{"file_path", "Path"},
+			{"filepath", "Path"},
+			{"subject", "Subject"},
+			{"body", "Body"},
+			{"content", "Content"},
+			{"query", "Query"},
+		}
+		var fields []DetailField
+		seen := make(map[string]struct{})
+		for _, p := range priority {
+			v, ok := obj[p.key]
+			if !ok || v == nil {
+				continue
+			}
+			s := formatAnyValue(v, 140)
+			if s == "" {
+				continue
+			}
+			fields = append(fields, DetailField{Label: p.label, Value: s})
+			seen[p.key] = struct{}{}
+			if len(fields) >= 4 {
+				return fields
+			}
+		}
+		if len(fields) > 0 {
+			return fields
+		}
+	}
+
+	return []DetailField{{Label: "Args", Value: truncateSingleLine(raw, 160)}}
 }
 
-// NewTTYBroker tries to open /dev/tty so prompts do not collide with child stdout/stderr;
+func formatAnyValue(v any, maxLen int) string {
+	switch x := v.(type) {
+	case string:
+		return truncateSingleLine(x, maxLen)
+	case []any:
+		var parts []string
+		for _, elem := range x {
+			if s, ok := elem.(string); ok {
+				parts = append(parts, s)
+			}
+		}
+		if len(parts) > 0 {
+			return truncateSingleLine(strings.Join(parts, ", "), maxLen)
+		}
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	return truncateSingleLine(string(b), maxLen)
+}
+
+func truncateSingleLine(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\n", " ↵ ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	runes := []rune(s)
+	if len(runes) > maxLen {
+		return string(runes[:maxLen-1]) + "…"
+	}
+	return s
+}
+
+// FormatProvenance returns a concise provenance line for cards and dialogs.
+func FormatProvenance(req Request, unicodeArrow bool) string {
+	arrow := "->"
+	if unicodeArrow {
+		arrow = "─▶"
+	}
+	if req.SourceTool != "" && req.Entity != "" {
+		return fmt.Sprintf("untrusted tool %q %s %s", req.SourceTool, arrow, req.Entity)
+	}
+	if req.Entity != "" {
+		return fmt.Sprintf("%s (%s)", req.Entity, req.Reason)
+	}
+	return req.Reason
+}
+
+// TTYBroker prompts the developer interactively on a terminal with an ANSI card.
+type TTYBroker struct {
+	mu      sync.Mutex
+	reader  *bufio.Reader
+	out     io.Writer
+	Color   bool
+	Timeout time.Duration
+}
+
+// NewTTYBroker tries to open /dev/tty so prompts do not collide with redirected stdio;
 // falls back to nil if no controlling TTY is available (caller should fail closed).
 func NewTTYBroker() *TTYBroker {
 	f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
 	if err != nil {
 		return nil
 	}
-	return &TTYBroker{in: f, out: f}
+	return &TTYBroker{
+		reader:  bufio.NewReader(f),
+		out:     f,
+		Color:   os.Getenv("NO_COLOR") == "",
+		Timeout: DefaultTimeout,
+	}
 }
 
 // NewStreamBroker creates an interactive broker backed by custom streams (for tests/demos).
 func NewStreamBroker(in io.Reader, out io.Writer) *TTYBroker {
-	return &TTYBroker{in: in, out: out}
+	return &TTYBroker{
+		reader:  bufio.NewReader(in),
+		out:     out,
+		Color:   false,
+		Timeout: DefaultTimeout,
+	}
 }
 
-func (b *TTYBroker) Approve(ctx context.Context, req Request) (bool, error) {
+func (b *TTYBroker) Approve(ctx context.Context, req Request) (Decision, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	fmt.Fprintf(b.out, "\n[torii ⛩️] HOLD (%s) %s\n", req.Kind, req.Target)
-	fmt.Fprintf(b.out, "  rule:   %s\n", req.RuleID)
-	fmt.Fprintf(b.out, "  reason: %s\n", req.Reason)
-	if req.Detail != "" {
-		detail := req.Detail
-		if len(detail) > 200 {
-			detail = detail[:200] + "..."
-		}
-		fmt.Fprintf(b.out, "  detail: %s\n", detail)
+	timeout := req.Timeout
+	if timeout <= 0 {
+		timeout = b.Timeout
 	}
-	fmt.Fprintf(b.out, "  allow? [y/N]: ")
+	if timeout <= 0 {
+		timeout = DefaultTimeout
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	b.renderCard(req, timeout)
 
 	type lineResult struct {
 		line string
@@ -82,20 +243,107 @@ func (b *TTYBroker) Approve(ctx context.Context, req Request) (bool, error) {
 	}
 	ch := make(chan lineResult, 1)
 	go func() {
-		r := bufio.NewReader(b.in)
-		line, err := r.ReadString('\n')
+		line, err := b.reader.ReadString('\n')
 		ch <- lineResult{line: line, err: err}
 	}()
 
 	select {
-	case <-ctx.Done():
-		fmt.Fprintf(b.out, "\n[torii] timed out -> denied\n")
-		return false, ctx.Err()
+	case <-waitCtx.Done():
+		fmt.Fprintf(b.out, "\n%s\n", b.style("33", "  ⏱ timed out -> denied (fail-closed)"))
+		return DecisionDeny, waitCtx.Err()
 	case res := <-ch:
 		if res.err != nil && res.line == "" {
-			return false, res.err
+			fmt.Fprintf(b.out, "\n%s\n", b.style("31", "  ✗ closed -> denied"))
+			return DecisionDeny, res.err
 		}
-		ans := strings.TrimSpace(strings.ToLower(res.line))
-		return ans == "y" || ans == "yes", nil
+		d := parseTTYChoice(res.line, req.Entity != "")
+		b.renderOutcome(d, req)
+		return d, nil
+	}
+}
+
+func parseTTYChoice(raw string, allowSessionScope bool) Decision {
+	ans := strings.TrimSpace(strings.ToLower(raw))
+	switch ans {
+	case "a", "y", "yes", "allow":
+		return DecisionAllowOnce
+	case "s", "session", "trust":
+		if allowSessionScope {
+			return DecisionAllowSession
+		}
+		return DecisionAllowOnce
+	case "x", "block", "never":
+		if allowSessionScope {
+			return DecisionDenySession
+		}
+		return DecisionDeny
+	default:
+		return DecisionDeny
+	}
+}
+
+func (b *TTYBroker) style(code, text string) string {
+	if !b.Color {
+		return text
+	}
+	return "\x1b[" + code + "m" + text + "\x1b[0m"
+}
+
+func (b *TTYBroker) renderCard(req Request, timeout time.Duration) {
+	border := b.style("33", "│")
+	header := fmt.Sprintf("╭─ %s %s ─────────────────────────────",
+		b.style("1;33", "torii ⛩️  HOLD"),
+		b.style("2", "· "+req.Kind),
+	)
+	footer := b.style("33", "╰──────────────────────────────────────────────────────")
+
+	fmt.Fprintf(b.out, "\n%s\n", header)
+
+	targetLabel := "Tool"
+	if req.Kind == "egress" {
+		targetLabel = "Host"
+	}
+	fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", targetLabel+":"), b.style("1;36", req.Target))
+
+	for _, f := range SummarizeDetail(req.Detail) {
+		fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", f.Label+":"), f.Value)
+	}
+
+	fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", "Rule:"), b.style("31", req.RuleID))
+	if prov := FormatProvenance(req, true); prov != "" {
+		fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", "Provenance:"), prov)
+	}
+	fmt.Fprintf(b.out, "%s\n", footer)
+
+	if req.Entity != "" {
+		fmt.Fprintf(b.out, "  %s Allow once      %s Trust %s (session)\n",
+			b.style("1;32", "[a]"),
+			b.style("1;36", "[s]"),
+			req.Entity,
+		)
+		fmt.Fprintf(b.out, "  %s Deny      %s Always deny %s (session)\n",
+			b.style("1;31", "[d/Enter]"),
+			b.style("31", "[x]"),
+			req.Entity,
+		)
+	} else {
+		fmt.Fprintf(b.out, "  %s Allow once   %s Deny\n",
+			b.style("1;32", "[a]"),
+			b.style("1;31", "[d/Enter]"),
+		)
+	}
+	fmt.Fprintf(b.out, "  Choice (%ds timeout -> deny): ", int(timeout.Seconds()))
+}
+
+func (b *TTYBroker) renderOutcome(d Decision, req Request) {
+	switch d {
+	case DecisionAllowOnce:
+		fmt.Fprintf(b.out, "  %s\n", b.style("32", "✓ allowed once"))
+	case DecisionAllowSession:
+		fmt.Fprintf(b.out, "  %s\n", b.style("36", fmt.Sprintf("✓ trusted %s for this session", req.Entity)))
+	case DecisionDenySession:
+		fmt.Fprintf(b.out, "  %s\n", b.style("31", fmt.Sprintf("✗ denied %s for this session", req.Entity)))
+	default:
+		fmt.Fprintf(b.out, "  %s\n", b.style("31", "✗ denied"))
 	}
 }
