@@ -110,6 +110,16 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			snap = taint.Analyze(conv)
 			sess.ApplySnapshot(snap, dlpFindings)
 		}
+		// Clients (like Pi) detect Sign-in-with-ChatGPT by comparing baseUrl === "https://api.openai.com/v1".
+		// When proxied via localhost, they may emit fields that OpenAI's subscription-sharing
+		// /v1/responses endpoint rejects. Strip only those incompatible fields for non-sk- Bearer tokens.
+		if upstreamBase.Host == "api.openai.com" &&
+			strings.HasSuffix(forwardPath, "/responses") &&
+			isChatGPTSubscriptionBearer(r.Header.Get("Authorization")) {
+			if cleaned, changed := sanitizeChatGPTResponsesBody(reqBody); changed {
+				reqBody = cleaned
+			}
+		}
 	}
 
 	targetURL := *upstreamBase
@@ -246,6 +256,50 @@ func joinURLPath(basePath, reqPath string) string {
 func isJSONPayload(b []byte) bool {
 	trimmed := bytes.TrimSpace(b)
 	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+func isChatGPTSubscriptionBearer(authHeader string) bool {
+	tok, ok := strings.CutPrefix(strings.TrimSpace(authHeader), "Bearer ")
+	if !ok {
+		return false
+	}
+	tok = strings.TrimSpace(tok)
+	return tok != "" && !strings.HasPrefix(tok, "sk-")
+}
+
+func sanitizeChatGPTResponsesBody(raw []byte) ([]byte, bool) {
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return raw, false
+	}
+	changed := false
+	for _, k := range []string{"max_output_tokens", "prompt_cache_retention", "prompt_cache_options", "temperature"} {
+		if _, exists := root[k]; exists {
+			delete(root, k)
+			changed = true
+		}
+	}
+	if inp, ok := root["input"].([]any); ok {
+		kept := make([]any, 0, len(inp))
+		for _, item := range inp {
+			if m, ok := item.(map[string]any); ok && m["type"] == "configuration_update" {
+				changed = true
+				continue
+			}
+			kept = append(kept, item)
+		}
+		if changed {
+			root["input"] = kept
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	out, err := json.Marshal(root)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
 }
 
 func copyHeadersPassthrough(dst, src http.Header) {

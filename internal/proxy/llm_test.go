@@ -328,3 +328,25 @@ func TestOpenAIResponsesSSEEmptyContentTypeBlocksAndScrubsCompleted(t *testing.T
 		}
 	}
 }
+
+func TestSanitizeChatGPTResponsesBody(t *testing.T) {
+	if isChatGPTSubscriptionBearer("Bearer sk-proj-123") {
+		t.Fatalf("API key sk- should not be treated as ChatGPT subscription JWT")
+	}
+	if !isChatGPTSubscriptionBearer("Bearer eyJhbGciOiJSUzI1NiJ9.payload.sig") {
+		t.Fatalf("expected JWT bearer to be detected as ChatGPT subscription token")
+	}
+
+	raw := []byte(`{"model":"gpt-6.2-sol","max_output_tokens":4096,"input":[{"role":"user","content":"hi"},{"type":"configuration_update","effort":"medium"}]}`)
+	cleaned, changed := sanitizeChatGPTResponsesBody(raw)
+	if !changed {
+		t.Fatalf("expected body to be sanitized")
+	}
+	s := string(cleaned)
+	if strings.Contains(s, "max_output_tokens") || strings.Contains(s, "configuration_update") {
+		t.Fatalf("unsupported subscription fields remained: %s", s)
+	}
+	if !strings.Contains(s, `"content":"hi"`) {
+		t.Fatalf("user input lost during sanitization: %s", s)
+	}
+}

@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -74,7 +73,7 @@ Usage:
   torii serve [flags]            Run standalone LLM API + CONNECT egress proxies
   torii claude [claude args...]  Wrap Claude Code (claude.ai OAuth, API key, or OpenRouter)
   torii codex  [codex args...]   Wrap Codex CLI (ChatGPT OAuth or OPENAI_API_KEY)
-  torii pi     [pi args...]      Wrap Pi (routes openai/anthropic/openrouter via overlay models.json)
+  torii pi     [pi args...]      Wrap Pi (routes providers via ephemeral -e extension)
   torii wrap -- <cmd> [args...]  Wrap any coding agent with BASE_URL + HTTPS_PROXY
 
 Wrapper flags (claude / codex / pi):
@@ -317,12 +316,14 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 			envOverrides["CODEX_API_KEY"] = os.Getenv("OPENAI_API_KEY")
 		}
 	case "pi":
-		overlayDir, err := buildPiOverlayDir(piSourceAgentDir(), llmBase)
+		// Inject a lightweight runtime extension (-e) instead of symlinking PI_CODING_AGENT_DIR
+		// so ~/.pi/agent/auth.json stays a real file and vault/auth extensions keep working cleanly.
+		extPath, err := writePiProxyExtension(llmBase)
 		if err != nil {
-			return fmt.Errorf("prepare pi models.json overlay: %w", err)
+			return fmt.Errorf("prepare pi proxy extension: %w", err)
 		}
-		defer os.RemoveAll(overlayDir)
-		envOverrides["PI_CODING_AGENT_DIR"] = overlayDir
+		defer os.Remove(extPath)
+		finalArgs = append([]string{"-e", extPath}, args...)
 	}
 
 	cmd := exec.Command(bin, finalArgs...)
@@ -344,95 +345,32 @@ func codexOAuthLoggedIn() bool {
 	return err == nil && info.Size() > 0
 }
 
-func piSourceAgentDir() string {
-	if d := os.Getenv("PI_CODING_AGENT_DIR"); d != "" {
-		return d
-	}
-	home, err := os.UserHomeDir()
+// writePiProxyExtension writes a tiny ephemeral Pi extension that redirects built-in
+// providers through Torii's LLM proxy via pi.registerProvider() without touching
+// PI_CODING_AGENT_DIR, auth.json, or models.json.
+func writePiProxyExtension(llmBase string) (string, error) {
+	f, err := os.CreateTemp("", "torii-pi-proxy-*.mjs")
 	if err != nil {
-		return ".pi/agent"
+		return "", err
 	}
-	return filepath.Join(home, ".pi", "agent")
+	script := fmt.Sprintf(`export default function (pi) {
+  const base = %q;
+  pi.registerProvider("anthropic", { baseUrl: base + "/anthropic" });
+  pi.registerProvider("openai", { baseUrl: base + "/openai/v1" });
+  pi.registerProvider("openai-codex", { baseUrl: base + "/codex" });
+  pi.registerProvider("openrouter", { baseUrl: base + "/openrouter/api/v1" });
 }
-
-// buildPiOverlayDir creates an ephemeral PI_CODING_AGENT_DIR that symlinks all entries
-// from srcDir (auth.json, settings.json, sessions, extensions, etc.) except models.json,
-// writing a merged models.json that points built-in providers through Torii's LLM proxy.
-func buildPiOverlayDir(srcDir, llmBase string) (string, error) {
-	tmpDir, err := os.MkdirTemp("", "torii-pi-*")
-	if err != nil {
+`, llmBase)
+	if _, err := f.WriteString(script); err != nil {
+		f.Close()
+		os.Remove(f.Name())
 		return "", err
 	}
-
-	if entries, err := os.ReadDir(srcDir); err == nil {
-		for _, e := range entries {
-			if e.Name() == "models.json" {
-				continue
-			}
-			srcPath := filepath.Join(srcDir, e.Name())
-			dstPath := filepath.Join(tmpDir, e.Name())
-			if err := os.Symlink(srcPath, dstPath); err != nil {
-				os.RemoveAll(tmpDir)
-				return "", err
-			}
-		}
-	}
-
-	root := map[string]any{}
-	if existing, err := os.ReadFile(filepath.Join(srcDir, "models.json")); err == nil && len(bytes.TrimSpace(existing)) > 0 {
-		_ = json.Unmarshal(existing, &root)
-	}
-	providers, ok := root["providers"].(map[string]any)
-	if !ok || providers == nil {
-		providers = map[string]any{}
-		root["providers"] = providers
-	}
-
-	overrides := map[string]string{
-		"anthropic":    llmBase + "/anthropic",
-		"openai":       llmBase + "/openai/v1",
-		"openai-codex": llmBase + "/codex",
-		"openrouter":   llmBase + "/openrouter/api/v1",
-	}
-	for name, baseURL := range overrides {
-		entry, ok := providers[name].(map[string]any)
-		if !ok || entry == nil {
-			entry = map[string]any{}
-		}
-		entry["baseUrl"] = baseURL
-		if name == "openai" {
-			// Pi's Sign-in-with-ChatGPT detector checks for the literal api.openai.com URL.
-			// When proxied via localhost, explicitly disable subscription-rejected fields so
-			// both ChatGPT OAuth and API-key sessions work cleanly through Torii.
-			compat, ok := entry["compat"].(map[string]any)
-			if !ok || compat == nil {
-				compat = map[string]any{}
-			}
-			for k, v := range map[string]any{
-				"supportsMidConvoEffort":          false,
-				"supportsMaxOutputTokens":         false,
-				"supportsLongCacheRetention":      false,
-				"supportsExplicitPromptCacheMode": false,
-			} {
-				if _, exists := compat[k]; !exists {
-					compat[k] = v
-				}
-			}
-			entry["compat"] = compat
-		}
-		providers[name] = entry
-	}
-
-	merged, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		os.RemoveAll(tmpDir)
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(tmpDir, "models.json"), merged, 0o600); err != nil {
-		os.RemoveAll(tmpDir)
-		return "", err
-	}
-	return tmpDir, nil
+	return f.Name(), nil
 }
 
 func mergeEnv(base []string, overrides map[string]string) []string {
