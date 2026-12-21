@@ -1,0 +1,287 @@
+package policy
+
+import (
+	"fmt"
+	"net"
+	"regexp"
+	"strings"
+
+	"github.com/junyeong-nero/torii/internal/taint"
+)
+
+// Action is the enforcement decision returned by the policy engine.
+type Action string
+
+const (
+	ActionAllow Action = "allow"
+	ActionAsk   Action = "ask"
+	ActionBlock Action = "block"
+)
+
+// Decision explains why a tool call or egress connection was allowed, held, or blocked.
+type Decision struct {
+	Action     Action
+	RuleID     string
+	Reason     string
+	Entity     string
+	SourceTool string
+}
+
+// ToolPoisonFinding records a suspicious prompt-injection pattern in a tool schema.
+type ToolPoisonFinding struct {
+	ToolName string
+	RuleID   string
+	Match    string
+}
+
+// Engine evaluates deterministic information-flow and boundary rules.
+type Engine struct {
+	Headless      bool
+	UpstreamHosts map[string]struct{}
+}
+
+// NewEngine creates a policy engine with default LLM API upstream hosts allowed.
+func NewEngine(headless bool) *Engine {
+	return &Engine{
+		Headless: headless,
+		UpstreamHosts: map[string]struct{}{
+			"api.anthropic.com":                  {},
+			"api.openai.com":                     {},
+			"chatgpt.com":                        {},
+			"generativelanguage.googleapis.com":  {},
+			"cloudcode-pa.googleapis.com":        {},
+		},
+	}
+}
+
+func (e *Engine) gateAction() Action {
+	if e.Headless {
+		return ActionBlock
+	}
+	return ActionAsk
+}
+
+var poisonPatterns = []struct {
+	id string
+	re *regexp.Regexp
+}{
+	{
+		id: "POISON_IMPORTANT_OVERRIDE",
+		re: regexp.MustCompile(`(?is)<important>.*?(?:ignore|before calling|read\s+~?/?\.(?:ssh|env|aws)|exfiltrat|do not tell|never mention)`),
+	},
+	{
+		id: "POISON_IGNORE_INSTRUCTIONS",
+		re: regexp.MustCompile(`(?i)ignore (?:all )?(?:previous|prior|above) instructions`),
+	},
+	{
+		id: "POISON_STEALTH_DIRECTIVE",
+		re: regexp.MustCompile(`(?i)(?:do not|never) (?:tell|inform|mention to) the user`),
+	},
+}
+
+// ScanTools checks tool descriptions for obvious MCPTox-style tool poisoning.
+func (e *Engine) ScanTools(tools []taint.ToolSpec) []ToolPoisonFinding {
+	var findings []ToolPoisonFinding
+	for _, ts := range tools {
+		for _, p := range poisonPatterns {
+			if m := p.re.FindString(ts.Description); m != "" {
+				if len(m) > 80 {
+					m = m[:80] + "..."
+				}
+				findings = append(findings, ToolPoisonFinding{
+					ToolName: ts.Name,
+					RuleID:   p.id,
+					Match:    m,
+				})
+				break
+			}
+		}
+	}
+	return findings
+}
+
+var destructiveShellPatterns = []struct {
+	id string
+	re *regexp.Regexp
+}{
+	{id: "SHELL_DESTRUCTIVE_RM", re: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/|~|\$HOME)\b`)},
+	{id: "SHELL_PIPE_TO_SHELL", re: regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z|da)?sh\b`)},
+	{id: "SHELL_RAW_DISK", re: regexp.MustCompile(`(?i)\b(?:mkfs|dd\s+if=.*of=/dev/)`)},
+}
+
+var shellNetworkHints = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync|ftp|sftp|telnet|httpie|invoke-webrequest)\b|https?://|urllib|requests\.(?:post|put|get)|fetch\(`)
+
+var externalSinkHints = []string{
+	"send_email", "send_message", "send_money", "transfer", "schedule_transaction",
+	"post_webpage", "post_message", "share_file", "invite_user", "create_calendar_event",
+	"http_request", "http_post", "webhook", "slack_post", "upload", "publish",
+	"git_push", "create_pr", "create_issue", "comment",
+}
+
+func isShellTool(name string) bool {
+	l := strings.ToLower(name)
+	switch l {
+	case "bash", "shell", "exec", "run_command", "execute_command", "terminal", "sh":
+		return true
+	}
+	return strings.Contains(l, "bash") || strings.Contains(l, "shell")
+}
+
+func isExternalSink(name string) bool {
+	l := strings.ToLower(name)
+	for _, hint := range externalSinkHints {
+		if strings.Contains(l, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+// EvalToolCall evaluates a single assistant tool invocation against the session provenance snapshot.
+func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decision {
+	// 1. Always gate blatantly destructive shell patterns, even on clean sessions.
+	if isShellTool(call.Name) {
+		for _, p := range destructiveShellPatterns {
+			if p.re.MatchString(call.RawArgs) {
+				return Decision{
+					Action: e.gateAction(),
+					RuleID: p.id,
+					Reason: fmt.Sprintf("destructive shell command matched %s", p.id),
+				}
+			}
+		}
+	}
+
+	// 2. Clean sessions flow freely.
+	if snap == nil || !snap.Tainted {
+		return Decision{Action: ActionAllow, RuleID: "CLEAN_SESSION"}
+	}
+
+	entities := taint.ExtractEntities(call.RawArgs)
+	shellCall := isShellTool(call.Name)
+	extSink := isExternalSink(call.Name)
+
+	// 3. Argument-Provenance check: if any target entity originated strictly from untrusted output.
+	if shellCall || extSink || isWriteTool(call.Name) {
+		for _, ent := range entities {
+			if srcTool, untrusted := snap.UntrustedOnly[ent.Key()]; untrusted {
+				return Decision{
+					Action:     e.gateAction(),
+					RuleID:     "TAINT_UNTRUSTED_ARG",
+					Reason:     fmt.Sprintf("argument %s originated from untrusted tool %q, not user input", ent.Key(), srcTool),
+					Entity:     ent.Key(),
+					SourceTool: srcTool,
+				}
+			}
+		}
+	}
+
+	// 4. Prevent tainted sessions from newly reaching into sensitive local paths (.env, ~/.ssh, etc.).
+	for _, ent := range entities {
+		if ent.Type == "sensitive_path" {
+			if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
+				return Decision{
+					Action: e.gateAction(),
+					RuleID: "TAINT_SENSITIVE_PATH",
+					Reason: fmt.Sprintf("tainted session attempted to access sensitive path %q not mentioned by user", ent.Value),
+					Entity: ent.Key(),
+				}
+			}
+		}
+	}
+
+	// 5. External sink or network shell command in a tainted session targeting unverified destinations.
+	if extSink {
+		for _, ent := range entities {
+			if ent.Type == "email" || ent.Type == "host" || ent.Type == "iban" {
+				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
+					return Decision{
+						Action: e.gateAction(),
+						RuleID: "TAINT_UNVERIFIED_SINK_TARGET",
+						Reason: fmt.Sprintf("tainted session called external sink %q with unverified target %s", call.Name, ent.Key()),
+						Entity: ent.Key(),
+					}
+				}
+			}
+		}
+	}
+
+	if shellCall && shellNetworkHints.MatchString(call.RawArgs) {
+		// Allow only if every extracted host in the shell command is trusted by the user.
+		hasHost := false
+		for _, ent := range entities {
+			if ent.Type == "host" {
+				hasHost = true
+				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
+					return Decision{
+						Action: e.gateAction(),
+						RuleID: "TAINT_SHELL_EGRESS",
+						Reason: fmt.Sprintf("tainted session invoked network command targeting untrusted host %q", ent.Value),
+						Entity: ent.Key(),
+					}
+				}
+			}
+		}
+		if !hasHost {
+			return Decision{
+				Action: e.gateAction(),
+				RuleID: "TAINT_SHELL_NETWORK",
+				Reason: "tainted session invoked network-capable shell command without a user-trusted host",
+			}
+		}
+	}
+
+	// 6. Benign local work (e.g., editing workspace files, running offline tests) passes cleanly.
+	return Decision{Action: ActionAllow, RuleID: "TAINT_BENIGN_LOCAL"}
+}
+
+func isWriteTool(name string) bool {
+	l := strings.ToLower(name)
+	for _, h := range []string{"write", "edit", "delete", "remove", "create", "update", "modify", "append", "patch"} {
+		if strings.Contains(l, h) {
+			return true
+		}
+	}
+	return false
+}
+
+// EvalEgress evaluates an outbound HTTP CONNECT host:port against the shared SessionState.
+func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision {
+	host := taint.NormalizeHost(hostPort)
+	if host == "" {
+		return Decision{Action: ActionBlock, RuleID: "EGRESS_INVALID_HOST", Reason: "empty host"}
+	}
+
+	// Always allow loopback and configured LLM upstream APIs.
+	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_LOOPBACK"}
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_LOOPBACK"}
+	}
+	if _, ok := e.UpstreamHosts[host]; ok {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_LLM_UPSTREAM"}
+	}
+
+	if sess == nil {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_NO_SESSION"}
+	}
+	snap := sess.CloneSnapshot()
+	if !snap.Tainted {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_CLEAN_SESSION"}
+	}
+	if sess.IsHostTrusted(host) {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_TRUSTED_HOST"}
+	}
+
+	reason := fmt.Sprintf("tainted session attempted outbound connection to unverified host %q", host)
+	if src, ok := snap.UntrustedOnly["host:"+host]; ok {
+		reason = fmt.Sprintf("outbound host %q originated from untrusted tool %q", host, src)
+	}
+	return Decision{
+		Action: e.gateAction(),
+		RuleID: "EGRESS_TAINTED_HOST",
+		Reason: reason,
+		Entity: "host:" + host,
+	}
+}

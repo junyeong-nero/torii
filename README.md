@@ -2,11 +2,27 @@
 
 **Keep your machine yours. Check everything crossing the gate.**
 
-Torii is a lightweight, single-binary local security proxy for AI coding agents (`claude`, `codex`, `pi`). It sits at both the LLM API boundary and the outbound network (`HTTP CONNECT`) boundary—sharing one deterministic taint and provenance state so trusted work flows freely while prompt-injected tool calls and stealthy `bash` exfiltration stop at the gate.
+Torii is a lightweight, single-binary local security proxy for AI coding agents (`claude`, `codex`, `pi`). It couples an LLM API reverse proxy (with OAuth passthrough, request-side secret DLP, and argument-provenance SSE `tool_use` gating) with a CA-free `HTTP CONNECT` domain egress proxy sharing one deterministic taint state.
 
-> Status: Design & early prototyping.
+## Quick Start
+
+```bash
+go build -o bin/torii ./cmd/torii
+
+# 1. Run the zero-API-key offline demo (DLP + benign utility + injection block + coupled egress)
+./bin/torii demo
+
+# 2. Wrap your local coding agent (preserves claude.ai / ChatGPT OAuth logins)
+./bin/torii claude
+./bin/torii codex
+./bin/torii wrap -- pi
+
+# 3. Or run standalone proxies (e.g., for AgentDojo / CodeIPI evaluation)
+./bin/torii serve --headless
+```
 
 ## Documentation
 
 - [Philosophy](docs/philosophy.md) — Core principles, trade-offs, and non-goals.
 - [Competitive Landscape & Benchmarks](docs/landscape.md) — Comparison against existing agent firewalls, academic IFC defenses, and target evaluation suites.
+- [Architecture](docs/architecture.md) — OAuth passthrough, provenance tracking, SSE buffering, coupled `CONNECT` egress, and threat model.

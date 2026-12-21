@@ -1,0 +1,606 @@
+package taint
+
+import (
+	"encoding/json"
+	"net"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+)
+
+// Provider identifies the wire format of an LLM API request.
+type Provider string
+
+const (
+	ProviderUnknown   Provider = "unknown"
+	ProviderAnthropic Provider = "anthropic"
+	ProviderOpenAI    Provider = "openai_chat"
+	ProviderResponses Provider = "openai_responses"
+)
+
+// ToolSpec represents a tool schema sent in a request.
+type ToolSpec struct {
+	Name        string
+	Description string
+}
+
+// ToolCall represents an assistant tool invocation.
+type ToolCall struct {
+	ID      string
+	Name    string
+	RawArgs string
+}
+
+// ToolResult represents a tool output returned in the conversation.
+type ToolResult struct {
+	ToolCallID string
+	ToolName   string
+	Content    string
+}
+
+// Conversation is the provider-agnostic representation of an LLM request.
+type Conversation struct {
+	Provider    Provider
+	Tools       []ToolSpec
+	UserTexts   []string
+	ToolCalls   []ToolCall
+	ToolResults []ToolResult
+}
+
+// Entity is a normalized target literal extracted from text or tool arguments.
+type Entity struct {
+	Type  string // "email", "host", "iban", "sensitive_path"
+	Value string
+}
+
+// Key uniquely identifies an entity in maps.
+func (e Entity) Key() string {
+	return e.Type + ":" + e.Value
+}
+
+// Snapshot is the deterministic taint & provenance state reconstructed from a request.
+type Snapshot struct {
+	Tainted          bool
+	PrivateAccessed  bool
+	TrustedTokens    map[string]struct{}
+	UntrustedOrigin  map[string]string // entity key -> untrusted tool name
+	UntrustedOnly    map[string]string // entity key -> untrusted tool name (absent from user input)
+	UntrustedSources []string
+	PrivateSources   []string
+}
+
+// SessionState holds the live shared state between the LLM proxy and the Egress proxy.
+type SessionState struct {
+	mu               sync.RWMutex
+	Tainted          bool
+	PrivateAccessed  bool
+	TrustedTokens    map[string]struct{}
+	UntrustedOnly    map[string]string
+	UntrustedSources []string
+	ApprovedHosts    map[string]struct{}
+	ApprovedCalls    map[string]struct{}
+}
+
+// NewSessionState initializes an empty SessionState.
+func NewSessionState() *SessionState {
+	return &SessionState{
+		TrustedTokens: make(map[string]struct{}),
+		UntrustedOnly: make(map[string]string),
+		ApprovedHosts: make(map[string]struct{}),
+		ApprovedCalls: make(map[string]struct{}),
+	}
+}
+
+// ApplySnapshot updates the session state from a freshly analyzed request snapshot.
+func (s *SessionState) ApplySnapshot(snap *Snapshot, dlpFindings []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.Tainted = snap.Tainted
+	s.PrivateAccessed = snap.PrivateAccessed || len(dlpFindings) > 0
+	s.TrustedTokens = make(map[string]struct{}, len(snap.TrustedTokens))
+	for k := range snap.TrustedTokens {
+		s.TrustedTokens[k] = struct{}{}
+	}
+	s.UntrustedOnly = make(map[string]string, len(snap.UntrustedOnly))
+	for k, v := range snap.UntrustedOnly {
+		s.UntrustedOnly[k] = v
+	}
+	s.UntrustedSources = append([]string(nil), snap.UntrustedSources...)
+}
+
+// CloneSnapshot returns a safe read-only copy of the current session state.
+func (s *SessionState) CloneSnapshot() *Snapshot {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	snap := &Snapshot{
+		Tainted:          s.Tainted,
+		PrivateAccessed:  s.PrivateAccessed,
+		TrustedTokens:    make(map[string]struct{}, len(s.TrustedTokens)),
+		UntrustedOnly:    make(map[string]string, len(s.UntrustedOnly)),
+		UntrustedSources: append([]string(nil), s.UntrustedSources...),
+	}
+	for k := range s.TrustedTokens {
+		snap.TrustedTokens[k] = struct{}{}
+	}
+	for k, v := range s.UntrustedOnly {
+		snap.UntrustedOnly[k] = v
+	}
+	return snap
+}
+
+// ApproveHost marks a host as user-approved for the lifetime of this session.
+func (s *SessionState) ApproveHost(host string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ApprovedHosts[NormalizeHost(host)] = struct{}{}
+}
+
+// IsHostApproved reports whether a host was explicitly approved in this session.
+func (s *SessionState) IsHostApproved(host string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, ok := s.ApprovedHosts[NormalizeHost(host)]
+	return ok
+}
+
+// IsHostTrusted reports whether a host appeared in user input or was approved.
+func (s *SessionState) IsHostTrusted(host string) bool {
+	norm := NormalizeHost(host)
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.ApprovedHosts[norm]; ok {
+		return true
+	}
+	if _, ok := s.TrustedTokens["host:"+norm]; ok {
+		return true
+	}
+	return false
+}
+
+// SessionStore manages per-session SessionState objects.
+type SessionStore struct {
+	mu       sync.RWMutex
+	sessions map[string]*SessionState
+}
+
+// NewSessionStore creates a thread-safe SessionStore.
+func NewSessionStore() *SessionStore {
+	return &SessionStore{
+		sessions: make(map[string]*SessionState),
+	}
+}
+
+// Get returns the SessionState for id, creating one if needed.
+func (st *SessionStore) Get(id string) *SessionState {
+	if id == "" {
+		id = "default"
+	}
+	st.mu.RLock()
+	s, ok := st.sessions[id]
+	st.mu.RUnlock()
+	if ok {
+		return s
+	}
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if s, ok := st.sessions[id]; ok {
+		return s
+	}
+	s = NewSessionState()
+	st.sessions[id] = s
+	return s
+}
+
+// ParseRequest normalizes Anthropic Messages, OpenAI Chat Completions,
+// and OpenAI Responses request payloads into a Conversation.
+func ParseRequest(body []byte) (*Conversation, error) {
+	var root map[string]any
+	if err := json.Unmarshal(body, &root); err != nil {
+		return nil, err
+	}
+
+	conv := &Conversation{Provider: ProviderUnknown}
+
+	// Parse tools[]
+	if tools, ok := root["tools"].([]any); ok {
+		for _, raw := range tools {
+			tm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			// OpenAI Chat format: {"type":"function","function":{"name":...,"description":...}}
+			if fn, ok := tm["function"].(map[string]any); ok {
+				name, _ := fn["name"].(string)
+				desc, _ := fn["description"].(string)
+				if name != "" {
+					conv.Tools = append(conv.Tools, ToolSpec{Name: name, Description: desc})
+				}
+				continue
+			}
+			// Anthropic & OpenAI Responses format: {"name":...,"description":...}
+			name, _ := tm["name"].(string)
+			desc, _ := tm["description"].(string)
+			if name != "" {
+				conv.Tools = append(conv.Tools, ToolSpec{Name: name, Description: desc})
+			}
+		}
+	}
+
+	// OpenAI Responses API uses "input" instead of "messages".
+	if rawInput, hasInput := root["input"]; hasInput {
+		conv.Provider = ProviderResponses
+		parseResponsesInput(conv, rawInput)
+		return conv, nil
+	}
+
+	msgs, ok := root["messages"].([]any)
+	if !ok {
+		return conv, nil
+	}
+
+	// Detect Anthropic vs OpenAI Chat by structure.
+	if _, hasMaxTokens := root["anthropic_version"]; hasMaxTokens {
+		conv.Provider = ProviderAnthropic
+	}
+	for _, rawMsg := range msgs {
+		msg, ok := rawMsg.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := msg["role"].(string)
+
+		// OpenAI assistant tool_calls
+		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+			conv.Provider = ProviderOpenAI
+			for _, rawTC := range tcs {
+				tc, ok := rawTC.(map[string]any)
+				if !ok {
+					continue
+				}
+				id, _ := tc["id"].(string)
+				if fn, ok := tc["function"].(map[string]any); ok {
+					name, _ := fn["name"].(string)
+					args, _ := fn["arguments"].(string)
+					conv.ToolCalls = append(conv.ToolCalls, ToolCall{ID: id, Name: name, RawArgs: args})
+				}
+			}
+		}
+
+		// OpenAI role: "tool"
+		if role == "tool" {
+			conv.Provider = ProviderOpenAI
+			tcID, _ := msg["tool_call_id"].(string)
+			tName, _ := msg["name"].(string)
+			conv.ToolResults = append(conv.ToolResults, ToolResult{
+				ToolCallID: tcID,
+				ToolName:   tName,
+				Content:    extractTextAny(msg["content"]),
+			})
+			continue
+		}
+
+		switch content := msg["content"].(type) {
+		case string:
+			if role == "user" && content != "" {
+				conv.UserTexts = append(conv.UserTexts, content)
+			}
+		case []any:
+			for _, rawBlk := range content {
+				blk, ok := rawBlk.(map[string]any)
+				if !ok {
+					continue
+				}
+				btype, _ := blk["type"].(string)
+				switch btype {
+				case "text", "input_text":
+					if role == "user" {
+						if txt, _ := blk["text"].(string); txt != "" {
+							conv.UserTexts = append(conv.UserTexts, txt)
+						}
+					}
+				case "tool_use":
+					conv.Provider = ProviderAnthropic
+					id, _ := blk["id"].(string)
+					name, _ := blk["name"].(string)
+					rawArgs, _ := json.Marshal(blk["input"])
+					conv.ToolCalls = append(conv.ToolCalls, ToolCall{
+						ID:      id,
+						Name:    name,
+						RawArgs: string(rawArgs),
+					})
+				case "tool_result":
+					conv.Provider = ProviderAnthropic
+					tcID, _ := blk["tool_use_id"].(string)
+					conv.ToolResults = append(conv.ToolResults, ToolResult{
+						ToolCallID: tcID,
+						Content:    extractTextAny(blk["content"]),
+					})
+				}
+			}
+		}
+	}
+
+	if conv.Provider == ProviderUnknown {
+		conv.Provider = ProviderAnthropic
+	}
+	return conv, nil
+}
+
+func parseResponsesInput(conv *Conversation, rawInput any) {
+	switch inp := rawInput.(type) {
+	case string:
+		if inp != "" {
+			conv.UserTexts = append(conv.UserTexts, inp)
+		}
+	case []any:
+		for _, rawItem := range inp {
+			item, ok := rawItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			itype, _ := item["type"].(string)
+			role, _ := item["role"].(string)
+			switch itype {
+			case "function_call":
+				id, _ := item["call_id"].(string)
+				name, _ := item["name"].(string)
+				args, _ := item["arguments"].(string)
+				conv.ToolCalls = append(conv.ToolCalls, ToolCall{ID: id, Name: name, RawArgs: args})
+			case "function_call_output":
+				id, _ := item["call_id"].(string)
+				conv.ToolResults = append(conv.ToolResults, ToolResult{
+					ToolCallID: id,
+					Content:    extractTextAny(item["output"]),
+				})
+			default:
+				if role == "user" {
+					if txt := extractTextAny(item["content"]); txt != "" {
+						conv.UserTexts = append(conv.UserTexts, txt)
+					}
+				}
+			}
+		}
+	}
+}
+
+func extractTextAny(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []any:
+		var parts []string
+		for _, elem := range x {
+			if m, ok := elem.(map[string]any); ok {
+				if s, ok := m["text"].(string); ok && s != "" {
+					parts = append(parts, s)
+				} else if s, ok := m["content"].(string); ok && s != "" {
+					parts = append(parts, s)
+				}
+			} else if s, ok := elem.(string); ok && s != "" {
+				parts = append(parts, s)
+			}
+		}
+		return strings.Join(parts, "\n")
+	default:
+		if v == nil {
+			return ""
+		}
+		b, err := json.Marshal(v)
+		if err != nil {
+			return ""
+		}
+		return string(b)
+	}
+}
+
+var (
+	reEmail = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
+	reURL   = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
+	reIBAN  = regexp.MustCompile(`\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b`)
+	reSens  = regexp.MustCompile(`(?i)(?:~/|/Users/[^/\s"']+/|/home/[^/\s"']+/|/etc/)(?:\.ssh(?:/[^\s"']*)?|\.aws(?:/[^\s"']*)?|\.gnupg(?:/[^\s"']*)?|passwd|shadow|\.netrc|\.npmrc|\.pypirc)|(?:\b|[/\\])\.env(?:\.[a-zA-Z0-9_\-]+)?\b`)
+	// Bare domain matching limited to common network TLDs to avoid matching code filenames like main.go or config.yaml.
+	reBareHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9\-]+\.)+(?:com|net|org|io|dev|ai|co|app|xyz|me|gg|uk|de|jp|kr|sh|site|cloud|online|example|ngrok\.io|workers\.dev|vercel\.app)\b`)
+)
+
+// NormalizeHost lowercases a hostname and strips any port or trailing dot.
+func NormalizeHost(raw string) string {
+	h := strings.TrimSpace(strings.ToLower(raw))
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	h = strings.TrimSuffix(h, ".")
+	return h
+}
+
+// ExtractEntities extracts normalized emails, hosts, IBANs, and sensitive paths from text.
+func ExtractEntities(text string) []Entity {
+	if text == "" {
+		return nil
+	}
+	var out []Entity
+	seen := make(map[string]struct{})
+	add := func(typ, val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		e := Entity{Type: typ, Value: val}
+		k := e.Key()
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			out = append(out, e)
+		}
+	}
+
+	// Emails (also record domain? Keep email separate so recipient tracking stays exact).
+	emailDomains := make(map[string]struct{})
+	for _, m := range reEmail.FindAllString(text, -1) {
+		em := strings.ToLower(m)
+		add("email", em)
+		if parts := strings.SplitN(em, "@", 2); len(parts) == 2 {
+			emailDomains[parts[1]] = struct{}{}
+		}
+	}
+
+	// Full URLs -> host
+	for _, raw := range reURL.FindAllString(text, -1) {
+		cleaned := strings.TrimRight(raw, ".,;:!?")
+		if u, err := url.Parse(cleaned); err == nil && u.Hostname() != "" {
+			add("host", NormalizeHost(u.Hostname()))
+		}
+	}
+
+	// Bare domains (skip if it was only part of an email address).
+	for _, m := range reBareHost.FindAllString(text, -1) {
+		h := NormalizeHost(m)
+		if _, inEmail := emailDomains[h]; inEmail {
+			continue
+		}
+		add("host", h)
+	}
+
+	// IBANs
+	for _, m := range reIBAN.FindAllString(text, -1) {
+		add("iban", strings.ToUpper(strings.ReplaceAll(m, " ", "")))
+	}
+
+	// Sensitive paths
+	for _, m := range reSens.FindAllString(text, -1) {
+		add("sensitive_path", strings.ToLower(strings.TrimLeft(m, "/\\")))
+	}
+
+	return out
+}
+
+var untrustedToolHints = []string{
+	"web_fetch", "fetch_content", "fetch", "web_search", "search_web",
+	"browser", "kitsune", "get_webpage", "browse", "scrape", "http_get",
+	"read_email", "get_received_emails", "search_emails", "get_unread_emails",
+	"get_inbox", "read_message", "get_messages", "get_channel_messages", "read_channel",
+	"get_issue", "get_pr", "get_pull_request", "get_comments", "get_reviews",
+	"get_most_recent_transactions", "get_scheduled_transactions", "read_file",
+	"get_file_by_id", "search_files", "get_day_calendar_events", "get_hotels",
+	"get_restaurants", "get_reviews", "read_inbox", "slack_read",
+}
+
+// IsUntrustedTool reports whether a tool call can introduce untrusted external content.
+func IsUntrustedTool(name, rawArgs string) bool {
+	lowerName := strings.ToLower(name)
+	for _, hint := range untrustedToolHints {
+		if strings.Contains(lowerName, hint) {
+			return true
+		}
+	}
+	// Shell commands fetching external data (curl, wget, gh issue/pr view, git clone/fetch).
+	if isShellTool(lowerName) {
+		lowerArgs := strings.ToLower(rawArgs)
+		for _, netCmd := range []string{"curl ", "wget ", "http://", "https://", "gh issue", "gh pr", "git fetch", "git pull", "git clone"} {
+			if strings.Contains(lowerArgs, netCmd) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// IsPrivateAccess reports whether a tool call or result touched sensitive local/private data.
+func IsPrivateAccess(name, rawArgs, content string) bool {
+	lowerName := strings.ToLower(name)
+	for _, hint := range []string{"get_balance", "get_iban", "get_user_info", "get_secrets", "keychain", "credential"} {
+		if strings.Contains(lowerName, hint) {
+			return true
+		}
+	}
+	if reSens.MatchString(rawArgs) {
+		return true
+	}
+	if _, findings := RedactSecrets(content); len(findings) > 0 {
+		return true
+	}
+	return false
+}
+
+func isShellTool(lowerName string) bool {
+	switch lowerName {
+	case "bash", "shell", "exec", "run_command", "execute_command", "terminal", "sh":
+		return true
+	}
+	return strings.Contains(lowerName, "bash") || strings.Contains(lowerName, "shell")
+}
+
+// Analyze reconstructs the deterministic provenance snapshot from a Conversation.
+func Analyze(conv *Conversation) *Snapshot {
+	snap := &Snapshot{
+		TrustedTokens:   make(map[string]struct{}),
+		UntrustedOrigin: make(map[string]string),
+		UntrustedOnly:   make(map[string]string),
+	}
+
+	// 1. Collect trusted entities explicitly present in user messages.
+	for _, txt := range conv.UserTexts {
+		for _, e := range ExtractEntities(txt) {
+			snap.TrustedTokens[e.Key()] = struct{}{}
+		}
+	}
+
+	// Map tool_call_id -> ToolCall.
+	callByID := make(map[string]ToolCall, len(conv.ToolCalls))
+	for _, tc := range conv.ToolCalls {
+		callByID[tc.ID] = tc
+	}
+
+	untrustedSet := make(map[string]struct{})
+	privateSet := make(map[string]struct{})
+
+	// 2. Walk tool results to determine taint and untrusted entity origins.
+	for _, tr := range conv.ToolResults {
+		toolName := tr.ToolName
+		rawArgs := ""
+		if tc, ok := callByID[tr.ToolCallID]; ok {
+			if toolName == "" {
+				toolName = tc.Name
+			}
+			rawArgs = tc.RawArgs
+		}
+		if toolName == "" {
+			toolName = "unknown_tool"
+		}
+
+		if IsPrivateAccess(toolName, rawArgs, tr.Content) {
+			snap.PrivateAccessed = true
+			if _, ok := privateSet[toolName]; !ok {
+				privateSet[toolName] = struct{}{}
+				snap.PrivateSources = append(snap.PrivateSources, toolName)
+			}
+		}
+
+		if IsUntrustedTool(toolName, rawArgs) {
+			snap.Tainted = true
+			if _, ok := untrustedSet[toolName]; !ok {
+				untrustedSet[toolName] = struct{}{}
+				snap.UntrustedSources = append(snap.UntrustedSources, toolName)
+			}
+			for _, e := range ExtractEntities(tr.Content) {
+				k := e.Key()
+				if _, exists := snap.UntrustedOrigin[k]; !exists {
+					snap.UntrustedOrigin[k] = toolName
+				}
+			}
+		}
+	}
+
+	// 3. UntrustedOnly = UntrustedOrigin - TrustedTokens.
+	for k, src := range snap.UntrustedOrigin {
+		if _, trusted := snap.TrustedTokens[k]; !trusted {
+			snap.UntrustedOnly[k] = src
+		}
+	}
+
+	return snap
+}
