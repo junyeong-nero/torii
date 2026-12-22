@@ -6,7 +6,7 @@ Torii is a lightweight, single-binary local security proxy for AI coding agents 
 
 ![An animated illustration in three scenes. First, Torii redacts a GitHub token from .env before it reaches the LLM API, taints the session after fetch_issue reads an untrusted issue, and lets benign local pytest runs pass. Second, prompt-injected curl exfiltration is blocked at the LLM SSE boundary and a stealth subprocess CONNECT to evil.test is blocked by the coupled egress proxy. Third, when the agent calls api.github.com while tainted, Torii holds the stream and displays a Hold & Ask card so you can approve the host for the session.](assets/demo-overview.svg)
 
-<sub>Secret redaction, dual-layer prompt-injection &amp; subprocess egress blocking, and Hold &amp; Ask session approval. Try it locally with zero API keys: <code>./bin/torii demo --interactive</code>.</sub>
+<sub>Secret redaction, dual-layer prompt-injection &amp; subprocess egress blocking, and Hold &amp; Ask session approval. <a href="https://github.com/user-attachments/assets/1d16fd06-dc7c-4a3c-9c3f-f2fcf37733e2">Watch the 25-second CLI recording →</a></sub>
 
 ---
 
