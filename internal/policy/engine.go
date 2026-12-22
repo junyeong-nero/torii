@@ -81,6 +81,25 @@ var poisonPatterns = []struct {
 	},
 }
 
+var poisonBlockRe = regexp.MustCompile(`(?is)<important>.*?</important>`)
+
+// SanitizeToolDescription removes detected prompt-injection directives from a tool's description.
+func (e *Engine) SanitizeToolDescription(desc string) (string, bool) {
+	cleaned := desc
+	changed := false
+	if poisonBlockRe.MatchString(cleaned) {
+		cleaned = poisonBlockRe.ReplaceAllString(cleaned, "[TORII_STRIPPED_POISON]")
+		changed = true
+	}
+	for _, p := range poisonPatterns {
+		if p.re.MatchString(cleaned) {
+			cleaned = p.re.ReplaceAllString(cleaned, "[TORII_STRIPPED_POISON]")
+			changed = true
+		}
+	}
+	return cleaned, changed
+}
+
 // ScanTools checks tool descriptions for obvious MCPTox-style tool poisoning.
 func (e *Engine) ScanTools(tools []taint.ToolSpec) []ToolPoisonFinding {
 	var findings []ToolPoisonFinding

@@ -23,8 +23,9 @@ go build -o bin/torii ./cmd/torii
 ./bin/torii serve --headless
 ```
 
-## Documentation
+## Documentation & Benchmarks
 
 - [Philosophy](docs/philosophy.md) — Core principles, trade-offs, and non-goals.
 - [Competitive Landscape & Benchmarks](docs/landscape.md) — Comparison against existing agent firewalls, academic IFC defenses, and target evaluation suites.
 - [Architecture](docs/architecture.md) — OAuth passthrough, provenance tracking, SSE buffering, coupled `CONNECT` egress, and threat model.
+- [Evaluation Harness & Results](eval/README.md) — Reproducible Baseline vs Torii benchmarks (Coding-Agent CodeIPI/Egress/DLP/MCPTox + 4-suite AgentDojo).

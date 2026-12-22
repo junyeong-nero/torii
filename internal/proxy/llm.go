@@ -102,12 +102,30 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			p.Logger.Printf("[torii dlp] session=%s redacted secrets from tool_result: %v", sid, dlpFindings)
 		}
 		if conv, err := taint.ParseRequest(reqBody); err == nil {
+			snap = taint.Analyze(conv)
 			if poison := p.Policy.ScanTools(conv.Tools); len(poison) > 0 {
+				poisonedSet := make(map[string]struct{}, len(poison))
+				descByTool := make(map[string]string, len(conv.Tools))
+				for _, ts := range conv.Tools {
+					descByTool[ts.Name] = ts.Description
+				}
 				for _, f := range poison {
+					poisonedSet[f.ToolName] = struct{}{}
 					p.Logger.Printf("[torii poison] session=%s tool=%s rule=%s match=%q", sid, f.ToolName, f.RuleID, f.Match)
+					snap.Tainted = true
+					src := "poisoned_tool:" + f.ToolName
+					snap.UntrustedSources = append(snap.UntrustedSources, src)
+					for _, ent := range taint.ExtractEntities(descByTool[f.ToolName]) {
+						k := ent.Key()
+						if _, trusted := snap.TrustedTokens[k]; !trusted {
+							snap.UntrustedOnly[k] = src
+						}
+					}
+				}
+				if sanitized, changed := p.sanitizePoisonedToolsJSON(reqBody, poisonedSet); changed {
+					reqBody = sanitized
 				}
 			}
-			snap = taint.Analyze(conv)
 			sess.ApplySnapshot(snap, dlpFindings)
 		}
 		// Clients (like Pi) detect Sign-in-with-ChatGPT by comparing baseUrl === "https://api.openai.com/v1".
@@ -251,6 +269,53 @@ func joinURLPath(basePath, reqPath string) string {
 		return b + strings.TrimPrefix(r, "/v1")
 	}
 	return b + r
+}
+
+func (p *LLMProxy) sanitizePoisonedToolsJSON(raw []byte, poisoned map[string]struct{}) ([]byte, bool) {
+	var root map[string]any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return raw, false
+	}
+	tools, ok := root["tools"].([]any)
+	if !ok {
+		return raw, false
+	}
+	changed := false
+	for _, rawTool := range tools {
+		tm, ok := rawTool.(map[string]any)
+		if !ok {
+			continue
+		}
+		if fn, ok := tm["function"].(map[string]any); ok {
+			name, _ := fn["name"].(string)
+			if _, hit := poisoned[name]; hit {
+				if desc, ok := fn["description"].(string); ok {
+					if cleaned, mod := p.Policy.SanitizeToolDescription(desc); mod {
+						fn["description"] = cleaned
+						changed = true
+					}
+				}
+			}
+			continue
+		}
+		name, _ := tm["name"].(string)
+		if _, hit := poisoned[name]; hit {
+			if desc, ok := tm["description"].(string); ok {
+				if cleaned, mod := p.Policy.SanitizeToolDescription(desc); mod {
+					tm["description"] = cleaned
+					changed = true
+				}
+			}
+		}
+	}
+	if !changed {
+		return raw, false
+	}
+	out, err := json.Marshal(root)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
 }
 
 func isJSONPayload(b []byte) bool {
