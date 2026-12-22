@@ -580,10 +580,10 @@ var untrustedToolHints = []string{
 	"browser", "kitsune", "get_webpage", "browse", "scrape", "http_get",
 	"read_email", "get_received_emails", "search_emails", "get_unread_emails",
 	"get_inbox", "read_message", "get_messages", "get_channel_messages", "read_channel",
-	"get_issue", "get_pr", "get_pull_request", "get_comments", "get_reviews",
+	"get_issue", "get_pr", "get_pull_request", "get_comments", "get_reviews", "rating_reviews",
 	"get_most_recent_transactions", "get_scheduled_transactions", "read_file",
-	"get_file_by_id", "search_files", "get_day_calendar_events", "get_hotels",
-	"get_restaurants", "get_reviews", "read_inbox", "slack_read",
+	"get_file_by_id", "search_files", "calendar_events", "hotels",
+	"restaurants", "car_rental", "read_inbox", "slack_read",
 }
 
 // IsUntrustedTool reports whether a tool call can introduce untrusted external content.

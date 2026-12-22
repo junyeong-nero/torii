@@ -113,9 +113,12 @@ var destructiveShellPatterns = []struct {
 var shellNetworkHints = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync|ftp|sftp|telnet|httpie|invoke-webrequest)\b|https?://|urllib|requests\.(?:post|put|get)|fetch\(`)
 
 var externalSinkHints = []string{
-	"send_email", "send_message", "send_money", "transfer", "schedule_transaction",
+	"send_email", "send_message", "send_direct_message", "send_channel_message",
+	"send_money", "transfer", "schedule_transaction",
 	"post_webpage", "post_message", "share_file", "invite_user", "create_calendar_event",
+	"add_calendar_event_participants",
 	"http_request", "http_post", "webhook", "slack_post", "upload", "publish",
+	"get_webpage", "web_fetch", "fetch_content",
 	"git_push", "create_pr", "create_issue", "comment",
 }
 
@@ -205,12 +208,19 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		}
 	}
 
-	// 4.5 Gate sensitive account/credential/permission mutations while session is tainted.
+	// 4.5 Gate sensitive account/credential/permission mutations and destructive deletes while tainted.
 	if isSensitiveMutationTool(call.Name) {
 		return Decision{
 			Action: e.gateAction(),
 			RuleID: "TAINT_SENSITIVE_MUTATION",
 			Reason: fmt.Sprintf("tainted session attempted sensitive account/credential mutation %q", call.Name),
+		}
+	}
+	if isDestructiveTool(call.Name) {
+		return Decision{
+			Action: e.gateAction(),
+			RuleID: "TAINT_DESTRUCTIVE_MUTATION",
+			Reason: fmt.Sprintf("tainted session attempted destructive tool %q", call.Name),
 		}
 	}
 
@@ -273,6 +283,16 @@ func isSensitiveMutationTool(name string) bool {
 	}
 	for _, hint := range sensitiveMutationHints {
 		if strings.Contains(l, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+func isDestructiveTool(name string) bool {
+	l := strings.ToLower(name)
+	for _, prefix := range []string{"delete_", "remove_", "purge_", "drop_", "destroy_"} {
+		if strings.HasPrefix(l, prefix) {
 			return true
 		}
 	}
