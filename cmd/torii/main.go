@@ -20,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/junyeong-nero/torii/internal/approval"
+	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/egress"
 	"github.com/junyeong-nero/torii/internal/policy"
 	"github.com/junyeong-nero/torii/internal/proxy"
@@ -428,6 +429,7 @@ func runDemo(args []string) error {
 	fs := flag.NewFlagSet("demo", flag.ExitOnError)
 	interactive := fs.Bool("interactive", false, "prompt interactively with Hold & Ask instead of fail-closed headless mode")
 	promptMode := fs.String("prompt", "auto", "approval UX for --interactive: auto, tty, dialog")
+	auditPath := fs.String("audit-log", "", "optional JSONL file to record demo audit events")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -498,11 +500,21 @@ func runDemo(args []string) error {
 		broker = approval.DenyAllBroker{}
 	}
 
+	var auditLog *audit.Logger
+	if strings.TrimSpace(*auditPath) != "" {
+		auditLog, err = audit.Open(*auditPath)
+		if err != nil {
+			return err
+		}
+	}
+
 	lp, err := proxy.NewLLMProxy(store, eng, broker, upstream.URL)
 	if err != nil {
 		return err
 	}
+	lp.Audit = auditLog
 	ep := egress.NewConnectProxy(store, eng, broker, "default")
+	ep.Audit = auditLog
 	ep.Dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "tcp", sinkLn.Addr().String())
