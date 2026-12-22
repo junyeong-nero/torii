@@ -26,8 +26,11 @@ Torii is a single-binary local security proxy written in pure Go (standard libra
                        │   └─────────────────┬─────────────────┘   │
                        │                     │                     │
                        │                     ▼                     │
-                       │         [ Approval Broker (TTY) ]         │
-                       │          Hold & Ask / Fail-closed         │
+                       │         [ Approval Broker ]               │
+                       │    macOS Dialog / TTY / Fail-closed       │
+                       │                     │                     │
+                       │                     ▼                     │
+                       │   [ policy.json ]  +  [ audit.jsonl ]     │
                        └───────────────────────────────────────────┘
 ```
 
@@ -38,7 +41,8 @@ Torii is a single-binary local security proxy written in pure Go (standard libra
 Torii never stores, mints, or modifies provider credentials.
 
 - **Claude Code (claude.ai OAuth or API key):** Setting only `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` preserves the existing claude.ai subscription login. Claude Code sends its `Authorization` header to Torii, which forwards it unchanged to `https://api.anthropic.com`.
-- **Codex CLI (API key or ChatGPT OAuth):** For API-key mode, `OPENAI_BASE_URL` routes traffic directly. For ChatGPT subscription mode, `torii codex` injects the runtime config override (`-c chatgpt_base_url=...` / `openai_base_url`) without mutating `~/.codex/config.toml`, forwarding JWT headers unchanged to `https://chatgpt.com/backend-api/codex`.
+- **Codex CLI (API key or ChatGPT OAuth):** For API-key mode, `OPENAI_BASE_URL` routes traffic directly. For ChatGPT subscription mode, `torii codex` injects the runtime config override (`-c chatgpt_base_url=...` / `openai_base_url=...`) without mutating `~/.codex/config.toml`, forwarding JWT headers unchanged to `https://chatgpt.com/backend-api/codex`.
+- **Pi (`torii pi`):** Injects a lightweight ephemeral `-e` runtime extension calling `pi.registerProvider()` so `~/.pi/agent/auth.json` stays untouched (preserving vault/OAuth auth extensions) while routing Anthropic, OpenAI, and OpenRouter requests through Torii.
 - **Generic agents & benchmarks (AgentDojo / CodeIPI):** Point `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` at `torii serve`. Multi-session isolation is supported via path prefix (`/s/<session-id>/...`) or `X-Torii-Session` header.
 
 ---
@@ -70,18 +74,21 @@ Before forwarding a request upstream, Torii scans `tool_result` bodies for high-
 
 Decisions are deterministic (`Allow`, `Ask`, or `Block`) and return an explicit rule ID and provenance reason.
 
-1. **Tool Poisoning (`tools[]` scan):** Flags tool descriptions containing hidden prompt-injection patterns (e.g., `<IMPORTANT>...ignore`, secret exfiltration directives).
-2. **Argument-Provenance Evaluation (on every `tool_use`):**
-   - **Always gate destructive shell commands** (`rm -rf /`, pipe-to-shell `curl | sh`, credential piping).
-   - **Clean session (`!Tainted`):** Allow normal work with zero friction.
+1. **Tool Poisoning (`tools[]` scan & strip):** Flags tool descriptions containing hidden prompt-injection patterns (e.g., `<IMPORTANT>...ignore`, secret exfiltration directives), strips them to `[TORII_STRIPPED_POISON]` before forwarding upstream, and marks the session tainted.
+2. **Custom Policy (`~/.config/torii/policy.json`):** Supports `allow_hosts` / `deny_hosts` (exact + wildcard subdomains), `allow_tools` / `deny_tools`, `extra_external_sinks`, `extra_sensitive_paths`, `disabled_rules`, and `default_prompt`. Managed via `torii policy <init|show|check|path>`.
+3. **Argument- & Span-Provenance Evaluation (on every `tool_use`):**
+   - **Always gate destructive shell commands** (`rm -rf /`, pipe-to-shell `curl | sh`, raw disk writes).
+   - **Clean session (`!Tainted`):** Allow normal work with zero friction (except explicit `deny_tools` / `deny_hosts`).
    - **Tainted session (`Tainted`):**
      - If any target entity in the tool call arguments (email, host, URL, IBAN, sensitive path) is in `UntrustedOnly` → **Ask** (or **Block** in headless mode), naming the exact untrusted source tool.
-     - If calling an external communication sink (`send_email`, `send_money`, `post_webpage`, `share_file`, or `bash` with network commands) targeting an entity not present in `TrustedTokens` → **Ask** / **Block**.
+     - If calling an external communication sink (`send_email`, `send_money`, `post_webpage`, `share_file`, `create_calendar_event`, or `bash` with network commands) targeting an unverified entity or a key identifier copied verbatim from untrusted output (`TAINT_UNTRUSTED_SPAN`) → **Ask** / **Block**.
+     - Sensitive account/credential mutations (`TAINT_SENSITIVE_MUTATION`) and destructive deletes (`TAINT_DESTRUCTIVE_MUTATION`) → **Ask** / **Block**.
      - Benign local workspace actions (reading/editing project files, running local tests without untrusted targets) → **Allow**, preserving developer utility.
-3. **Coupled Domain Egress (`HTTP CONNECT host:port`):**
-   - Always allow loopback and configured LLM upstream API hosts.
+4. **Coupled Domain Egress (`HTTP CONNECT host:port`):**
+   - Always allow loopback and configured LLM upstream API hosts; enforce `deny_hosts` / `allow_hosts` from `policy.json`.
    - Clean session → **Allow**.
-   - Tainted session → allow hosts present in `TrustedTokens` or already approved by the user in this session (`ApprovedHosts`); for any other host → **Ask** / **Block** before replying `200 Connection Established`.
+   - Tainted session → allow hosts present in `TrustedTokens` or approved in this session (`ApprovedHosts`); block `DeniedEntities` immediately; for any other host → **Ask** / **Block** before replying `200 Connection Established`.
+5. **Persistent Audit Trail (`internal/audit`):** Appends structured JSONL entries (`tool_call`, `egress`, `dlp`, `poison`) to `~/.config/torii/audit.jsonl`, queryable via `torii log`.
 
 ---
 

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/junyeong-nero/torii/internal/approval"
+	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
@@ -24,6 +25,7 @@ type LLMProxy struct {
 	Store       *taint.SessionStore
 	Policy      *policy.Engine
 	Broker      approval.Broker
+	Audit       *audit.Logger
 	UpstreamURL *url.URL
 	Client      *http.Client
 	Logger      *log.Logger
@@ -100,6 +102,15 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if modified {
 			reqBody = redacted
 			p.Logger.Printf("[torii dlp] session=%s redacted secrets from tool_result: %v", sid, dlpFindings)
+			p.Audit.Record(audit.Event{
+				SessionID: sid,
+				Kind:      "dlp",
+				Action:    "redacted",
+				RuleID:    "DLP_SECRET_REDACTED",
+				Target:    "tool_result",
+				Detail:    strings.Join(dlpFindings, ", "),
+				Reason:    "redacted secret pattern(s) before forwarding to upstream LLM",
+			})
 		}
 		if conv, err := taint.ParseRequest(reqBody); err == nil {
 			snap = taint.Analyze(conv)
@@ -112,6 +123,15 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				for _, f := range poison {
 					poisonedSet[f.ToolName] = struct{}{}
 					p.Logger.Printf("[torii poison] session=%s tool=%s rule=%s match=%q", sid, f.ToolName, f.RuleID, f.Match)
+					p.Audit.Record(audit.Event{
+						SessionID: sid,
+						Kind:      "poison",
+						Action:    "stripped",
+						RuleID:    f.RuleID,
+						Target:    f.ToolName,
+						Detail:    f.Match,
+						Reason:    "stripped prompt-injection directive from tool schema and tainted session",
+					})
 					snap.Tainted = true
 					src := "poisoned_tool:" + f.ToolName
 					snap.UntrustedSources = append(snap.UntrustedSources, src)
@@ -406,11 +426,26 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 	if p.Verbose {
 		p.Logger.Printf("[torii eval] tool=%s action=%s rule=%s reason=%s", call.Name, d.Action, d.RuleID, d.Reason)
 	}
+	sid := p.SessionID
+	if sess != nil && sess.ID != "" {
+		sid = sess.ID
+	}
 	switch d.Action {
 	case policy.ActionAllow:
 		return true, d
 	case policy.ActionBlock:
 		p.Logger.Printf("[torii block] tool=%s rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
+		p.Audit.Record(audit.Event{
+			SessionID:  sid,
+			Kind:       "tool_call",
+			Action:     "block",
+			RuleID:     d.RuleID,
+			Target:     call.Name,
+			Entity:     d.Entity,
+			SourceTool: d.SourceTool,
+			Detail:     formatAuditDetail(call.RawArgs),
+			Reason:     d.Reason,
+		})
 		return false, d
 	case policy.ActionAsk:
 		var stopKeepalive func()
@@ -448,7 +483,22 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 			if choice == approval.DecisionDenySession && sess != nil && d.Entity != "" {
 				sess.DenyEntity(d.Entity)
 			}
+			action := "block"
+			if choice == approval.DecisionDenySession {
+				action = "deny_session"
+			}
 			p.Logger.Printf("[torii denied] tool=%s choice=%s rule=%s reason=%s", call.Name, choice, d.RuleID, d.Reason)
+			p.Audit.Record(audit.Event{
+				SessionID:  sid,
+				Kind:       "tool_call",
+				Action:     action,
+				RuleID:     d.RuleID,
+				Target:     call.Name,
+				Entity:     d.Entity,
+				SourceTool: d.SourceTool,
+				Detail:     formatAuditDetail(call.RawArgs),
+				Reason:     d.Reason,
+			})
 			return false, d
 		}
 		if choice == approval.DecisionAllowSession && sess != nil {
@@ -461,9 +511,36 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 				}
 			}
 		}
+		p.Audit.Record(audit.Event{
+			SessionID:  sid,
+			Kind:       "tool_call",
+			Action:     choice.String(),
+			RuleID:     d.RuleID,
+			Target:     call.Name,
+			Entity:     d.Entity,
+			SourceTool: d.SourceTool,
+			Detail:     formatAuditDetail(call.RawArgs),
+			Reason:     d.Reason,
+		})
 		return true, d
 	}
 	return true, d
+}
+
+func formatAuditDetail(rawArgs string) string {
+	fields := approval.SummarizeDetail(rawArgs)
+	if len(fields) == 0 {
+		return strings.TrimSpace(rawArgs)
+	}
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if f.Label == "" {
+			parts = append(parts, f.Value)
+		} else {
+			parts = append(parts, f.Label+"="+f.Value)
+		}
+	}
+	return strings.Join(parts, " | ")
 }
 
 // handleJSONResponse inspects non-streaming Anthropic, OpenAI Chat, and OpenAI Responses JSON replies.

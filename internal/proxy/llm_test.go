@@ -7,10 +7,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/junyeong-nero/torii/internal/approval"
+	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
@@ -379,6 +381,12 @@ func TestPoisonedToolSchemaSanitizedAndTaintsSession(t *testing.T) {
 	store := taint.NewSessionStore()
 	eng := policy.NewEngine(true)
 	lp, _ := NewLLMProxy(store, eng, approval.DenyAllBroker{}, upstream.URL)
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	auditLog, err := audit.Open(auditPath)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	lp.Audit = auditLog
 	proxySrv := httptest.NewServer(lp)
 	defer proxySrv.Close()
 
@@ -408,5 +416,13 @@ func TestPoisonedToolSchemaSanitizedAndTaintsSession(t *testing.T) {
 	if resp.Header.Get("X-Torii-Blocked") != "1" || !strings.Contains(string(body), "TAINT_SENSITIVE_PATH") {
 		t.Fatalf("expected poisoned follow-up read_file(~/.ssh/id_rsa) blocked, got header=%q body=%s",
 			resp.Header.Get("X-Torii-Blocked"), string(body))
+	}
+	// 3. Both poison stripping and tool_call block were recorded in audit.jsonl.
+	evs, err := audit.ReadEvents(auditPath, audit.Filter{})
+	if err != nil {
+		t.Fatalf("audit.ReadEvents: %v", err)
+	}
+	if len(evs) != 2 || evs[0].Kind != "poison" || evs[0].Action != "stripped" || evs[1].Kind != "tool_call" || evs[1].Action != "block" {
+		t.Fatalf("unexpected audit events: %+v", evs)
 	}
 }

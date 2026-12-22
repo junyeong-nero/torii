@@ -1,9 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/junyeong-nero/torii/internal/audit"
 )
 
 func TestWritePiProxyExtension(t *testing.T) {
@@ -36,5 +41,82 @@ func TestSelectBrokerModes(t *testing.T) {
 	}
 	if _, mode := selectBroker(false, "deny", false); mode != "deny" {
 		t.Fatalf("explicit deny must select deny, got %q", mode)
+	}
+}
+
+func TestPolicyCLIInitCheckShow(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "policy.json")
+
+	var out bytes.Buffer
+	if err := runPolicy([]string{"init", "--file", p}, &out); err != nil {
+		t.Fatalf("policy init: %v", err)
+	}
+	if !strings.Contains(out.String(), "created starter policy") {
+		t.Fatalf("unexpected init output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runPolicy([]string{"check", "--file", p}, &out); err != nil {
+		t.Fatalf("policy check: %v", err)
+	}
+	if !strings.Contains(out.String(), "OK:") {
+		t.Fatalf("unexpected check output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := runPolicy([]string{"show", "--file", p}, &out); err != nil {
+		t.Fatalf("policy show: %v", err)
+	}
+	if !strings.Contains(out.String(), "api.github.com") {
+		t.Fatalf("unexpected show output: %s", out.String())
+	}
+}
+
+func TestLogCLIReadSummaryJSONClear(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "audit.jsonl")
+	l, err := audit.Open(p)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	ts := time.Date(2026, 4, 21, 12, 0, 0, 0, time.UTC)
+	l.Record(audit.Event{Timestamp: ts, SessionID: "s1", Kind: "dlp", Action: "redacted", RuleID: "DLP_SECRET_REDACTED", Target: "tool_result", Detail: "GITHUB_TOKEN"})
+	l.Record(audit.Event{Timestamp: ts.Add(time.Second), SessionID: "s1", Kind: "tool_call", Action: "block", RuleID: "TAINT_UNTRUSTED_ARG", Target: "bash", SourceTool: "fetch_issue", Detail: "curl https://evil.test"})
+	l.Record(audit.Event{Timestamp: ts.Add(2 * time.Second), SessionID: "s1", Kind: "egress", Action: "block", RuleID: "EGRESS_TAINTED_HOST", Target: "evil.test:443", Reason: "unverified host"})
+
+	var out bytes.Buffer
+	if err := runLog([]string{"--file", p, "--action", "block"}, &out); err != nil {
+		t.Fatalf("log --action block: %v", err)
+	}
+	if !strings.Contains(out.String(), "TAINT_UNTRUSTED_ARG") || !strings.Contains(out.String(), "EGRESS_TAINTED_HOST") || strings.Contains(out.String(), "DLP_SECRET_REDACTED") {
+		t.Fatalf("unexpected filtered log output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runLog([]string{"--file", p, "--summary"}, &out); err != nil {
+		t.Fatalf("log --summary: %v", err)
+	}
+	if !strings.Contains(out.String(), "Total events: 3") || !strings.Contains(out.String(), "block") {
+		t.Fatalf("unexpected summary output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runLog([]string{"--file", p, "--json", "-n", "1"}, &out); err != nil {
+		t.Fatalf("log --json -n 1: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 1 || !strings.Contains(lines[0], "EGRESS_TAINTED_HOST") {
+		t.Fatalf("unexpected json -n 1 output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := runLog([]string{"--file", p, "--clear"}, &out); err != nil {
+		t.Fatalf("log --clear: %v", err)
+	}
+	out.Reset()
+	if err := runLog([]string{"--file", p}, &out); err != nil {
+		t.Fatalf("log after clear: %v", err)
+	}
+	if !strings.Contains(out.String(), "No audit events found") {
+		t.Fatalf("expected empty message after clear, got:\n%s", out.String())
 	}
 }

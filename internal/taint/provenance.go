@@ -82,6 +82,7 @@ type Snapshot struct {
 
 // SessionState holds the live shared state between the LLM proxy and the Egress proxy.
 type SessionState struct {
+	ID               string
 	mu               sync.RWMutex
 	Tainted          bool
 	PrivateAccessed  bool
@@ -296,6 +297,7 @@ func (st *SessionStore) Get(id string) *SessionState {
 		return s
 	}
 	s = NewSessionState()
+	s.ID = id
 	st.sessions[id] = s
 	return s
 }

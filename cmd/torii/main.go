@@ -46,6 +46,10 @@ func main() {
 		err = runWrap(os.Args[2:])
 	case "demo":
 		err = runDemo(os.Args[2:])
+	case "log":
+		err = runLog(os.Args[2:], os.Stdout)
+	case "policy":
+		err = runPolicy(os.Args[2:], os.Stdout)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -75,10 +79,14 @@ Usage:
   torii codex  [codex args...]   Wrap Codex CLI (ChatGPT OAuth or OPENAI_API_KEY)
   torii pi     [pi args...]      Wrap Pi (routes providers via ephemeral -e extension)
   torii wrap -- <cmd> [args...]  Wrap any coding agent with BASE_URL + HTTPS_PROXY
+  torii log [flags]              Inspect persistent security audit log (~/.config/torii/audit.jsonl)
+  torii policy <init|show|check|path>  Manage custom policy config (~/.config/torii/policy.json)
 
 Wrapper flags (claude / codex / pi):
   --torii-headless               Fail closed without interactive prompts
   --torii-prompt <mode>          Approval UX: auto (default), dialog, tty, deny (or TORII_PROMPT)
+  --torii-policy <path>          Custom policy.json path (default: ~/.config/torii/policy.json)
+  --torii-audit-log <path>       Audit JSONL log path, or "none" to disable (or TORII_AUDIT_LOG)
   --torii-verbose                Log routed LLM & egress decisions (or set TORII_VERBOSE=1)
   --torii-upstream <url>         Override default upstream (e.g. https://openrouter.ai/api)
 `)
@@ -138,7 +146,9 @@ func runServe(args []string) error {
 	egressAddr := fs.String("egress-addr", "127.0.0.1:8788", "listen address for the HTTP CONNECT egress proxy")
 	upstream := fs.String("upstream", "", "default upstream LLM base URL (optional; /anthropic, /openai, /codex, /openrouter always work)")
 	headless := fs.Bool("headless", false, "fail closed without interactive prompts")
-	promptMode := fs.String("prompt", "auto", "approval prompt mode: auto, tty, dialog, deny")
+	promptMode := fs.String("prompt", "", "approval prompt mode: auto, tty, dialog, deny")
+	policyPath := fs.String("policy", "", "path to custom policy.json (default: ~/.config/torii/policy.json)")
+	auditPath := fs.String("audit-log", "", "path to audit JSONL log, or \"none\" to disable (default: ~/.config/torii/audit.jsonl)")
 	verbose := fs.Bool("verbose", os.Getenv("TORII_VERBOSE") != "", "log routed LLM requests and egress decisions")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -146,8 +156,11 @@ func runServe(args []string) error {
 
 	logger := log.New(os.Stderr, "", log.LstdFlags)
 	store := taint.NewSessionStore()
-	eng := policy.NewEngine(*headless)
-	broker, activePrompt := selectBroker(*headless, *promptMode, false)
+	eng, auditLog, effectivePrompt, err := loadRuntimePolicyAndAudit(*policyPath, *auditPath, *promptMode, *headless, logger)
+	if err != nil {
+		return err
+	}
+	broker, activePrompt := selectBroker(*headless, effectivePrompt, false)
 
 	lp, err := proxy.NewLLMProxy(store, eng, broker, *upstream)
 	if err != nil {
@@ -155,10 +168,12 @@ func runServe(args []string) error {
 	}
 	lp.Logger = logger
 	lp.Verbose = *verbose
+	lp.Audit = auditLog
 
 	ep := egress.NewConnectProxy(store, eng, broker, "default")
 	ep.Logger = logger
 	ep.Verbose = *verbose
+	ep.Audit = auditLog
 
 	llmLn, err := net.Listen("tcp", *llmAddr)
 	if err != nil {
@@ -204,7 +219,9 @@ func runWrappedAgent(kind string, agentArgs []string) error {
 	headless := false
 	verbose := os.Getenv("TORII_VERBOSE") != ""
 	upstream := ""
-	promptMode := "auto"
+	promptMode := ""
+	policyPath := ""
+	auditPath := ""
 	var passthrough []string
 	for i := 0; i < len(agentArgs); i++ {
 		a := agentArgs[i]
@@ -218,6 +235,16 @@ func runWrappedAgent(kind string, agentArgs []string) error {
 			i++
 		case strings.HasPrefix(a, "--torii-prompt="):
 			promptMode = strings.TrimPrefix(a, "--torii-prompt=")
+		case a == "--torii-policy" && i+1 < len(agentArgs):
+			policyPath = agentArgs[i+1]
+			i++
+		case strings.HasPrefix(a, "--torii-policy="):
+			policyPath = strings.TrimPrefix(a, "--torii-policy=")
+		case a == "--torii-audit-log" && i+1 < len(agentArgs):
+			auditPath = agentArgs[i+1]
+			i++
+		case strings.HasPrefix(a, "--torii-audit-log="):
+			auditPath = strings.TrimPrefix(a, "--torii-audit-log=")
 		case a == "--torii-upstream" && i+1 < len(agentArgs):
 			upstream = agentArgs[i+1]
 			i++
@@ -227,14 +254,16 @@ func runWrappedAgent(kind string, agentArgs []string) error {
 			passthrough = append(passthrough, a)
 		}
 	}
-	return launchChild(kind, kind, passthrough, upstream, headless, verbose, promptMode)
+	return launchChild(kind, kind, passthrough, upstream, headless, verbose, promptMode, policyPath, auditPath)
 }
 
 func runWrap(args []string) error {
 	fs := flag.NewFlagSet("wrap", flag.ExitOnError)
 	upstream := fs.String("upstream", "", "optional default upstream LLM base URL")
 	headless := fs.Bool("headless", false, "fail closed without interactive prompts")
-	promptMode := fs.String("prompt", "auto", "approval prompt mode: auto, dialog, tty, deny")
+	promptMode := fs.String("prompt", "", "approval prompt mode: auto, dialog, tty, deny")
+	policyPath := fs.String("policy", "", "path to custom policy.json (default: ~/.config/torii/policy.json)")
+	auditPath := fs.String("audit-log", "", "path to audit JSONL log, or \"none\" to disable")
 	verbose := fs.Bool("verbose", os.Getenv("TORII_VERBOSE") != "", "log routed LLM requests and egress decisions")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -243,14 +272,17 @@ func runWrap(args []string) error {
 	if len(rest) == 0 {
 		return fmt.Errorf("wrap requires a command, e.g. torii wrap -- pi")
 	}
-	return launchChild("wrap", rest[0], rest[1:], *upstream, *headless, *verbose, *promptMode)
+	return launchChild("wrap", rest[0], rest[1:], *upstream, *headless, *verbose, *promptMode, *policyPath, *auditPath)
 }
 
-func launchChild(kind, bin string, args []string, upstream string, headless, verbose bool, promptMode string) error {
+func launchChild(kind, bin string, args []string, upstream string, headless, verbose bool, promptMode, policyPath, auditPath string) error {
 	store := taint.NewSessionStore()
-	eng := policy.NewEngine(headless)
-	broker, activePrompt := selectBroker(headless, promptMode, true)
 	logger := log.New(os.Stderr, "", 0)
+	eng, auditLog, effectivePrompt, err := loadRuntimePolicyAndAudit(policyPath, auditPath, promptMode, headless, logger)
+	if err != nil {
+		return err
+	}
+	broker, activePrompt := selectBroker(headless, effectivePrompt, true)
 
 	lp, err := proxy.NewLLMProxy(store, eng, broker, upstream)
 	if err != nil {
@@ -258,10 +290,12 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	}
 	lp.Logger = logger
 	lp.Verbose = verbose
+	lp.Audit = auditLog
 
 	ep := egress.NewConnectProxy(store, eng, broker, "default")
 	ep.Logger = logger
 	ep.Verbose = verbose
+	ep.Audit = auditLog
 
 	llmLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

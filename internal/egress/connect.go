@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/junyeong-nero/torii/internal/approval"
+	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
@@ -21,6 +22,7 @@ type ConnectProxy struct {
 	Store     *taint.SessionStore
 	Policy    *policy.Engine
 	Broker    approval.Broker
+	Audit     *audit.Logger
 	SessionID string
 	Logger    *log.Logger
 	Verbose   bool
@@ -65,6 +67,16 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decision := p.Policy.EvalEgress(sess, target)
 	switch decision.Action {
 	case policy.ActionBlock:
+		p.Audit.Record(audit.Event{
+			SessionID:  sid,
+			Kind:       "egress",
+			Action:     "block",
+			RuleID:     decision.RuleID,
+			Target:     target,
+			Entity:     decision.Entity,
+			SourceTool: decision.SourceTool,
+			Reason:     decision.Reason,
+		})
 		p.reject(w, target, decision)
 		return
 	case policy.ActionAsk:
@@ -77,15 +89,39 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			SourceTool: decision.SourceTool,
 		})
 		if err != nil || !choice.Allowed() {
-			if choice == approval.DecisionDenySession && decision.Entity != "" {
-				sess.DenyEntity(decision.Entity)
+			action := "block"
+			if choice == approval.DecisionDenySession {
+				action = "deny_session"
+				if decision.Entity != "" {
+					sess.DenyEntity(decision.Entity)
+				}
 			}
+			p.Audit.Record(audit.Event{
+				SessionID:  sid,
+				Kind:       "egress",
+				Action:     action,
+				RuleID:     decision.RuleID,
+				Target:     target,
+				Entity:     decision.Entity,
+				SourceTool: decision.SourceTool,
+				Reason:     decision.Reason,
+			})
 			p.reject(w, target, decision)
 			return
 		}
 		if choice == approval.DecisionAllowSession {
 			sess.ApproveHost(target)
 		}
+		p.Audit.Record(audit.Event{
+			SessionID:  sid,
+			Kind:       "egress",
+			Action:     choice.String(),
+			RuleID:     decision.RuleID,
+			Target:     target,
+			Entity:     decision.Entity,
+			SourceTool: decision.SourceTool,
+			Reason:     decision.Reason,
+		})
 	}
 
 	if p.Verbose {

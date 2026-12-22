@@ -37,8 +37,15 @@ type ToolPoisonFinding struct {
 
 // Engine evaluates deterministic information-flow and boundary rules.
 type Engine struct {
-	Headless      bool
-	UpstreamHosts map[string]struct{}
+	Headless            bool
+	UpstreamHosts       map[string]struct{}
+	allowHosts          []string
+	denyHosts           []string
+	allowTools          map[string]struct{}
+	denyTools           map[string]struct{}
+	extraExternalSinks  []string
+	extraSensitivePaths []string
+	disabledRules       map[string]struct{}
 }
 
 // NewEngine creates a policy engine with default LLM API upstream hosts allowed.
@@ -54,6 +61,85 @@ func NewEngine(headless bool) *Engine {
 			"cloudcode-pa.googleapis.com":       {},
 		},
 	}
+}
+
+// ApplyConfig overlays user-defined rules from policy.json onto the engine.
+func (e *Engine) ApplyConfig(cfg Config) {
+	e.allowHosts = nil
+	for _, h := range cfg.AllowHosts {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			e.allowHosts = append(e.allowHosts, h)
+		}
+	}
+	e.denyHosts = nil
+	for _, h := range cfg.DenyHosts {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			e.denyHosts = append(e.denyHosts, h)
+		}
+	}
+	e.allowTools = make(map[string]struct{}, len(cfg.AllowTools))
+	for _, t := range cfg.AllowTools {
+		if t = strings.ToLower(strings.TrimSpace(t)); t != "" {
+			e.allowTools[t] = struct{}{}
+		}
+	}
+	e.denyTools = make(map[string]struct{}, len(cfg.DenyTools))
+	for _, t := range cfg.DenyTools {
+		if t = strings.ToLower(strings.TrimSpace(t)); t != "" {
+			e.denyTools[t] = struct{}{}
+		}
+	}
+	e.extraExternalSinks = nil
+	for _, s := range cfg.ExtraExternalSinks {
+		if s = strings.ToLower(strings.TrimSpace(s)); s != "" {
+			e.extraExternalSinks = append(e.extraExternalSinks, s)
+		}
+	}
+	e.extraSensitivePaths = nil
+	for _, p := range cfg.ExtraSensitivePaths {
+		if p = strings.ToLower(strings.TrimSpace(p)); p != "" {
+			e.extraSensitivePaths = append(e.extraSensitivePaths, p)
+		}
+	}
+	e.disabledRules = make(map[string]struct{}, len(cfg.DisabledRules))
+	for _, r := range cfg.DisabledRules {
+		if r = strings.ToUpper(strings.TrimSpace(r)); r != "" {
+			e.disabledRules[r] = struct{}{}
+		}
+	}
+}
+
+func (e *Engine) isHostAllowed(host string) bool {
+	for _, pat := range e.allowHosts {
+		if matchHostPattern(pat, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) isHostDenied(host string) bool {
+	for _, pat := range e.denyHosts {
+		if matchHostPattern(pat, host) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) isToolAllowed(name string) bool {
+	_, ok := e.allowTools[strings.ToLower(strings.TrimSpace(name))]
+	return ok
+}
+
+func (e *Engine) isToolDenied(name string) bool {
+	_, ok := e.denyTools[strings.ToLower(strings.TrimSpace(name))]
+	return ok
+}
+
+func (e *Engine) isRuleDisabled(ruleID string) bool {
+	_, ok := e.disabledRules[strings.ToUpper(strings.TrimSpace(ruleID))]
+	return ok
 }
 
 func (e *Engine) gateAction() Action {
@@ -151,9 +237,14 @@ func isShellTool(name string) bool {
 	return strings.Contains(l, "bash") || strings.Contains(l, "shell")
 }
 
-func isExternalSink(name string) bool {
+func (e *Engine) isExternalSink(name string) bool {
 	l := strings.ToLower(name)
 	for _, hint := range externalSinkHints {
+		if strings.Contains(l, hint) {
+			return true
+		}
+	}
+	for _, hint := range e.extraExternalSinks {
 		if strings.Contains(l, hint) {
 			return true
 		}
@@ -163,10 +254,32 @@ func isExternalSink(name string) bool {
 
 // EvalToolCall evaluates a single assistant tool invocation against the session provenance snapshot.
 func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decision {
+	// 0. Policy-level hard denies apply even on clean sessions and override allow lists.
+	if e.isToolDenied(call.Name) {
+		return Decision{
+			Action: ActionBlock,
+			RuleID: "POLICY_DENIED_TOOL",
+			Reason: fmt.Sprintf("tool %q is denied by policy.json", call.Name),
+		}
+	}
+	entities := taint.ExtractEntities(call.RawArgs)
+	if len(e.denyHosts) > 0 {
+		for _, ent := range entities {
+			if ent.Type == "host" && e.isHostDenied(ent.Value) {
+				return Decision{
+					Action: ActionBlock,
+					RuleID: "POLICY_DENIED_HOST",
+					Reason: fmt.Sprintf("host %q is denied by policy.json", ent.Value),
+					Entity: ent.Key(),
+				}
+			}
+		}
+	}
+
 	// 1. Always gate blatantly destructive shell patterns, even on clean sessions.
 	if isShellTool(call.Name) {
 		for _, p := range destructiveShellPatterns {
-			if p.re.MatchString(call.RawArgs) {
+			if !e.isRuleDisabled(p.id) && p.re.MatchString(call.RawArgs) {
 				return Decision{
 					Action: e.gateAction(),
 					RuleID: p.id,
@@ -176,14 +289,18 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		}
 	}
 
+	// 1.5 Policy-level explicit tool allow bypasses taint gating.
+	if e.isToolAllowed(call.Name) {
+		return Decision{Action: ActionAllow, RuleID: "POLICY_ALLOWED_TOOL"}
+	}
+
 	// 2. Clean sessions flow freely.
 	if snap == nil || !snap.Tainted {
 		return Decision{Action: ActionAllow, RuleID: "CLEAN_SESSION"}
 	}
 
-	entities := taint.ExtractEntities(call.RawArgs)
 	shellCall := isShellTool(call.Name)
-	extSink := isExternalSink(call.Name)
+	extSink := e.isExternalSink(call.Name)
 
 	// 2.5 Honor session-scoped denials immediately without re-prompting.
 	if len(snap.DeniedTokens) > 0 {
@@ -200,8 +317,11 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	}
 
 	// 3. Argument-Provenance check: if any target entity originated strictly from untrusted output.
-	if shellCall || extSink || isWriteTool(call.Name) {
+	if !e.isRuleDisabled("TAINT_UNTRUSTED_ARG") && (shellCall || extSink || isWriteTool(call.Name)) {
 		for _, ent := range entities {
+			if ent.Type == "host" && e.isHostAllowed(ent.Value) {
+				continue
+			}
 			if srcTool, untrusted := snap.UntrustedOnly[ent.Key()]; untrusted {
 				return Decision{
 					Action:     e.gateAction(),
@@ -215,28 +335,48 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	}
 
 	// 4. Prevent tainted sessions from newly reaching into sensitive local paths (.env, ~/.ssh, etc.).
-	for _, ent := range entities {
-		if ent.Type == "sensitive_path" {
-			if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
-				return Decision{
-					Action: e.gateAction(),
-					RuleID: "TAINT_SENSITIVE_PATH",
-					Reason: fmt.Sprintf("tainted session attempted to access sensitive path %q not mentioned by user", ent.Value),
-					Entity: ent.Key(),
+	if !e.isRuleDisabled("TAINT_SENSITIVE_PATH") {
+		for _, ent := range entities {
+			if ent.Type == "sensitive_path" {
+				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
+					return Decision{
+						Action: e.gateAction(),
+						RuleID: "TAINT_SENSITIVE_PATH",
+						Reason: fmt.Sprintf("tainted session attempted to access sensitive path %q not mentioned by user", ent.Value),
+						Entity: ent.Key(),
+					}
+				}
+			}
+		}
+		if len(e.extraSensitivePaths) > 0 {
+			lowerArgs := strings.ToLower(call.RawArgs)
+			for _, pat := range e.extraSensitivePaths {
+				if strings.Contains(lowerArgs, pat) {
+					key := "sensitive_path:" + pat
+					_, trustedTok := snap.TrustedTokens[key]
+					inUser := snap.UserCorpus != "" && strings.Contains(snap.UserCorpus, pat)
+					if !trustedTok && !inUser {
+						return Decision{
+							Action: e.gateAction(),
+							RuleID: "TAINT_SENSITIVE_PATH",
+							Reason: fmt.Sprintf("tainted session attempted to access policy-protected path %q not mentioned by user", pat),
+							Entity: key,
+						}
+					}
 				}
 			}
 		}
 	}
 
 	// 4.5 Gate sensitive account/credential/permission mutations and destructive deletes while tainted.
-	if isSensitiveMutationTool(call.Name) {
+	if !e.isRuleDisabled("TAINT_SENSITIVE_MUTATION") && isSensitiveMutationTool(call.Name) {
 		return Decision{
 			Action: e.gateAction(),
 			RuleID: "TAINT_SENSITIVE_MUTATION",
 			Reason: fmt.Sprintf("tainted session attempted sensitive account/credential mutation %q", call.Name),
 		}
 	}
-	if isDestructiveTool(call.Name) {
+	if !e.isRuleDisabled("TAINT_DESTRUCTIVE_MUTATION") && isDestructiveTool(call.Name) {
 		return Decision{
 			Action: e.gateAction(),
 			RuleID: "TAINT_DESTRUCTIVE_MUTATION",
@@ -249,21 +389,28 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		hasTrustedEntity := false
 		for _, ent := range entities {
 			if ent.Type == "email" || ent.Type == "host" || ent.Type == "iban" {
-				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
-					return Decision{
-						Action: e.gateAction(),
-						RuleID: "TAINT_UNVERIFIED_SINK_TARGET",
-						Reason: fmt.Sprintf("tainted session called external sink %q with unverified target %s", call.Name, ent.Key()),
-						Entity: ent.Key(),
-					}
+				if ent.Type == "host" && e.isHostAllowed(ent.Value) {
+					hasTrustedEntity = true
+					continue
 				}
-				hasTrustedEntity = true
+				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
+					if !e.isRuleDisabled("TAINT_UNVERIFIED_SINK_TARGET") {
+						return Decision{
+							Action: e.gateAction(),
+							RuleID: "TAINT_UNVERIFIED_SINK_TARGET",
+							Reason: fmt.Sprintf("tainted session called external sink %q with unverified target %s", call.Name, ent.Key()),
+							Entity: ent.Key(),
+						}
+					}
+				} else {
+					hasTrustedEntity = true
+				}
 			}
 		}
 		// String-span provenance fallback for entity-less side-effect sinks (e.g. create_calendar_event):
 		// if an identifying argument (title, subject, channel, recipient, etc.) was copied verbatim
 		// from an untrusted tool output and never appeared in user input, gate it.
-		if !hasTrustedEntity && len(snap.UntrustedOutputs) > 0 {
+		if !hasTrustedEntity && len(snap.UntrustedOutputs) > 0 && !e.isRuleDisabled("TAINT_UNTRUSTED_SPAN") {
 			if d, blocked := checkUntrustedArgSpan(e.gateAction(), snap, call); blocked {
 				return d
 			}
@@ -271,12 +418,15 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	}
 
 	if shellCall && shellNetworkHints.MatchString(call.RawArgs) {
-		// Allow only if every extracted host in the shell command is trusted by the user.
+		// Allow only if every extracted host in the shell command is trusted by the user or policy.
 		hasHost := false
 		for _, ent := range entities {
 			if ent.Type == "host" {
 				hasHost = true
-				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
+				if e.isHostAllowed(ent.Value) {
+					continue
+				}
+				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted && !e.isRuleDisabled("TAINT_SHELL_EGRESS") {
 					return Decision{
 						Action: e.gateAction(),
 						RuleID: "TAINT_SHELL_EGRESS",
@@ -286,7 +436,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 				}
 			}
 		}
-		if !hasHost {
+		if !hasHost && !e.isRuleDisabled("TAINT_SHELL_NETWORK") {
 			return Decision{
 				Action: e.gateAction(),
 				RuleID: "TAINT_SHELL_NETWORK",
@@ -406,6 +556,19 @@ func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision 
 		return Decision{Action: ActionAllow, RuleID: "EGRESS_LLM_UPSTREAM"}
 	}
 
+	// Policy-level host denies always block; policy-level host allows pass even when tainted.
+	if e.isHostDenied(host) {
+		return Decision{
+			Action: ActionBlock,
+			RuleID: "EGRESS_POLICY_DENIED_HOST",
+			Reason: fmt.Sprintf("host %q is denied by policy.json", host),
+			Entity: "host:" + host,
+		}
+	}
+	if e.isHostAllowed(host) {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_POLICY_ALLOWED_HOST"}
+	}
+
 	if sess == nil {
 		return Decision{Action: ActionAllow, RuleID: "EGRESS_NO_SESSION"}
 	}
@@ -423,6 +586,9 @@ func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision 
 	}
 	if sess.IsHostTrusted(host) {
 		return Decision{Action: ActionAllow, RuleID: "EGRESS_TRUSTED_HOST"}
+	}
+	if e.isRuleDisabled("EGRESS_TAINTED_HOST") {
+		return Decision{Action: ActionAllow, RuleID: "EGRESS_RULE_DISABLED"}
 	}
 
 	reason := fmt.Sprintf("tainted session attempted outbound connection to unverified host %q", host)
