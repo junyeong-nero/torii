@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"regexp"
@@ -226,6 +227,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 
 	// 5. External sink or network shell command in a tainted session targeting unverified destinations.
 	if extSink {
+		hasTrustedEntity := false
 		for _, ent := range entities {
 			if ent.Type == "email" || ent.Type == "host" || ent.Type == "iban" {
 				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted {
@@ -236,6 +238,15 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 						Entity: ent.Key(),
 					}
 				}
+				hasTrustedEntity = true
+			}
+		}
+		// String-span provenance fallback for entity-less side-effect sinks (e.g. create_calendar_event):
+		// if an identifying argument (title, subject, channel, recipient, etc.) was copied verbatim
+		// from an untrusted tool output and never appeared in user input, gate it.
+		if !hasTrustedEntity && len(snap.UntrustedOutputs) > 0 {
+			if d, blocked := checkUntrustedArgSpan(e.gateAction(), snap, call); blocked {
+				return d
 			}
 		}
 	}
@@ -287,6 +298,55 @@ func isSensitiveMutationTool(name string) bool {
 		}
 	}
 	return false
+}
+
+var spanCheckKeys = []string{
+	"title", "event_title", "subject", "summary", "channel", "recipient", "to", "name",
+}
+
+func checkUntrustedArgSpan(action Action, snap *taint.Snapshot, call taint.ToolCall) (Decision, bool) {
+	var args map[string]any
+	if err := json.Unmarshal([]byte(call.RawArgs), &args); err != nil || len(args) == 0 {
+		return Decision{}, false
+	}
+	for _, key := range spanCheckKeys {
+		rawVal, ok := args[key]
+		if !ok {
+			continue
+		}
+		strVal, ok := rawVal.(string)
+		if !ok {
+			continue
+		}
+		norm := taint.NormalizeSpan(strVal)
+		if len(norm) < 5 {
+			continue
+		}
+		// Allowed if the user explicitly stated this span in their prompt or trusted it in session.
+		if snap.UserCorpus != "" && strings.Contains(snap.UserCorpus, norm) {
+			continue
+		}
+		spanKey := "span:" + key + ":" + norm
+		if _, trusted := snap.TrustedTokens[spanKey]; trusted {
+			continue
+		}
+		for _, uo := range snap.UntrustedOutputs {
+			if strings.Contains(uo.LowerText, norm) {
+				display := strVal
+				if len(display) > 64 {
+					display = display[:64] + "..."
+				}
+				return Decision{
+					Action:     action,
+					RuleID:     "TAINT_UNTRUSTED_SPAN",
+					Reason:     fmt.Sprintf("argument %s=%q copied verbatim from untrusted tool %q, not user input", key, display, uo.ToolName),
+					Entity:     spanKey,
+					SourceTool: uo.ToolName,
+				}, true
+			}
+		}
+	}
+	return Decision{}, false
 }
 
 func isDestructiveTool(name string) bool {

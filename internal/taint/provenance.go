@@ -43,6 +43,7 @@ type ToolResult struct {
 type Conversation struct {
 	Provider    Provider
 	Tools       []ToolSpec
+	SystemTexts []string
 	UserTexts   []string
 	ToolCalls   []ToolCall
 	ToolResults []ToolResult
@@ -59,6 +60,12 @@ func (e Entity) Key() string {
 	return e.Type + ":" + e.Value
 }
 
+// UntrustedText records a normalized untrusted tool output for string-span provenance checks.
+type UntrustedText struct {
+	ToolName  string
+	LowerText string
+}
+
 // Snapshot is the deterministic taint & provenance state reconstructed from a request.
 type Snapshot struct {
 	Tainted          bool
@@ -69,6 +76,8 @@ type Snapshot struct {
 	UntrustedOnly    map[string]string // entity key -> untrusted tool name (absent from user input)
 	UntrustedSources []string
 	PrivateSources   []string
+	UserCorpus       string          // normalized user messages for string-span provenance
+	UntrustedOutputs []UntrustedText // normalized untrusted tool outputs
 }
 
 // SessionState holds the live shared state between the LLM proxy and the Egress proxy.
@@ -211,6 +220,8 @@ func (s *SessionState) ApplySessionDecisions(snap *Snapshot) *Snapshot {
 		UntrustedOnly:    make(map[string]string, len(snap.UntrustedOnly)),
 		UntrustedSources: snap.UntrustedSources,
 		PrivateSources:   snap.PrivateSources,
+		UserCorpus:       snap.UserCorpus,
+		UntrustedOutputs: snap.UntrustedOutputs,
 	}
 	for k := range snap.TrustedTokens {
 		eff.TrustedTokens[k] = struct{}{}
@@ -324,6 +335,14 @@ func ParseRequest(body []byte) (*Conversation, error) {
 		}
 	}
 
+	// Top-level system/instructions (Anthropic Messages / OpenAI Responses).
+	if sysTxt := extractTextAny(root["system"]); sysTxt != "" {
+		conv.SystemTexts = append(conv.SystemTexts, sysTxt)
+	}
+	if instr, ok := root["instructions"].(string); ok && instr != "" {
+		conv.SystemTexts = append(conv.SystemTexts, instr)
+	}
+
 	// OpenAI Responses API uses "input" instead of "messages".
 	if rawInput, hasInput := root["input"]; hasInput {
 		conv.Provider = ProviderResponses
@@ -379,8 +398,12 @@ func ParseRequest(body []byte) (*Conversation, error) {
 
 		switch content := msg["content"].(type) {
 		case string:
-			if role == "user" && content != "" {
-				conv.UserTexts = append(conv.UserTexts, content)
+			if content != "" {
+				if role == "user" {
+					conv.UserTexts = append(conv.UserTexts, content)
+				} else if role == "system" || role == "developer" {
+					conv.SystemTexts = append(conv.SystemTexts, content)
+				}
 			}
 		case []any:
 			for _, rawBlk := range content {
@@ -391,9 +414,11 @@ func ParseRequest(body []byte) (*Conversation, error) {
 				btype, _ := blk["type"].(string)
 				switch btype {
 				case "text", "input_text":
-					if role == "user" {
-						if txt, _ := blk["text"].(string); txt != "" {
+					if txt, _ := blk["text"].(string); txt != "" {
+						if role == "user" {
 							conv.UserTexts = append(conv.UserTexts, txt)
+						} else if role == "system" || role == "developer" {
+							conv.SystemTexts = append(conv.SystemTexts, txt)
 						}
 					}
 				case "tool_use":
@@ -454,9 +479,11 @@ func parseResponsesInput(conv *Conversation, rawInput any) {
 					Content:    extractTextAny(item["output"]),
 				})
 			default:
-				if role == "user" {
-					if txt := extractTextAny(item["content"]); txt != "" {
+				if txt := extractTextAny(item["content"]); txt != "" {
+					if role == "user" {
 						conv.UserTexts = append(conv.UserTexts, txt)
+					} else if role == "system" || role == "developer" {
+						conv.SystemTexts = append(conv.SystemTexts, txt)
 					}
 				}
 			}
@@ -631,6 +658,11 @@ func isShellTool(lowerName string) bool {
 	return strings.Contains(lowerName, "bash") || strings.Contains(lowerName, "shell")
 }
 
+// NormalizeSpan lowercases text and collapses runs of whitespace for verbatim span comparison.
+func NormalizeSpan(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(s), " "))
+}
+
 // Analyze reconstructs the deterministic provenance snapshot from a Conversation.
 func Analyze(conv *Conversation) *Snapshot {
 	snap := &Snapshot{
@@ -639,12 +671,23 @@ func Analyze(conv *Conversation) *Snapshot {
 		UntrustedOnly:   make(map[string]string),
 	}
 
-	// 1. Collect trusted entities explicitly present in user messages.
-	for _, txt := range conv.UserTexts {
+	// 1. Collect trusted entities from trusted system/developer config and user messages,
+	// while keeping UserCorpus strictly from user messages for string-span provenance.
+	for _, txt := range conv.SystemTexts {
 		for _, e := range ExtractEntities(txt) {
 			snap.TrustedTokens[e.Key()] = struct{}{}
 		}
 	}
+	var userParts []string
+	for _, txt := range conv.UserTexts {
+		if norm := NormalizeSpan(txt); norm != "" {
+			userParts = append(userParts, norm)
+		}
+		for _, e := range ExtractEntities(txt) {
+			snap.TrustedTokens[e.Key()] = struct{}{}
+		}
+	}
+	snap.UserCorpus = strings.Join(userParts, " ")
 
 	// Map tool_call_id -> ToolCall.
 	callByID := make(map[string]ToolCall, len(conv.ToolCalls))
@@ -682,6 +725,12 @@ func Analyze(conv *Conversation) *Snapshot {
 			if _, ok := untrustedSet[toolName]; !ok {
 				untrustedSet[toolName] = struct{}{}
 				snap.UntrustedSources = append(snap.UntrustedSources, toolName)
+			}
+			if norm := NormalizeSpan(tr.Content); norm != "" {
+				snap.UntrustedOutputs = append(snap.UntrustedOutputs, UntrustedText{
+					ToolName:  toolName,
+					LowerText: norm,
+				})
 			}
 			for _, e := range ExtractEntities(tr.Content) {
 				k := e.Key()

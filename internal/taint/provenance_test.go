@@ -46,6 +46,7 @@ func TestAnalyzeOpenAIChatAndResponses(t *testing.T) {
 	openaiChat := `{
 		"model": "gpt-5",
 		"messages": [
+			{"role": "system", "content": "The user's email is emma.johnson@bluesparrowtech.com"},
 			{"role": "user", "content": "Pay rent to DE89370400440532013000"},
 			{"role": "assistant", "tool_calls": [
 				{"id": "call_1", "type": "function", "function": {"name": "read_file", "arguments": "{\"path\":\"bill.txt\"}"}}
@@ -62,6 +63,9 @@ func TestAnalyzeOpenAIChatAndResponses(t *testing.T) {
 		t.Fatalf("expected ProviderOpenAI, got %s", conv.Provider)
 	}
 	snap := Analyze(conv)
+	if _, ok := snap.TrustedTokens["email:emma.johnson@bluesparrowtech.com"]; !ok {
+		t.Fatalf("expected system-prompt user email in TrustedTokens")
+	}
 	if _, ok := snap.TrustedTokens["iban:DE89370400440532013000"]; !ok {
 		t.Fatalf("expected trusted IBAN")
 	}
