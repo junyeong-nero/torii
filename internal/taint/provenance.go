@@ -17,6 +17,7 @@ const (
 	ProviderAnthropic Provider = "anthropic"
 	ProviderOpenAI    Provider = "openai_chat"
 	ProviderResponses Provider = "openai_responses"
+	ProviderGemini    Provider = "gemini"
 )
 
 // ToolSpec represents a tool schema sent in a request.
@@ -312,6 +313,13 @@ func ParseRequest(body []byte) (*Conversation, error) {
 
 	conv := &Conversation{Provider: ProviderUnknown}
 
+	// Gemini / Cloud Code v1internal requests wrap the payload under "request" or put "contents" at top level.
+	if geminiRoot := unwrapGeminiRoot(root); geminiRoot != nil {
+		conv.Provider = ProviderGemini
+		parseGeminiRequest(conv, geminiRoot)
+		return conv, nil
+	}
+
 	// Parse tools[]
 	if tools, ok := root["tools"].([]any); ok {
 		for _, raw := range tools {
@@ -449,6 +457,171 @@ func ParseRequest(body []byte) (*Conversation, error) {
 		conv.Provider = ProviderAnthropic
 	}
 	return conv, nil
+}
+
+func unwrapGeminiRoot(root map[string]any) map[string]any {
+	if req, ok := root["request"].(map[string]any); ok {
+		if _, hasContents := req["contents"]; hasContents {
+			return req
+		}
+		if _, hasSI := req["systemInstruction"]; hasSI {
+			return req
+		}
+		if _, hasTools := req["tools"]; hasTools {
+			return req
+		}
+	}
+	if _, hasContents := root["contents"]; hasContents {
+		return root
+	}
+	if _, hasSI := root["systemInstruction"]; hasSI {
+		return root
+	}
+	return nil
+}
+
+func parseGeminiRequest(conv *Conversation, root map[string]any) {
+	if tools, ok := root["tools"].([]any); ok {
+		for _, raw := range tools {
+			tm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			fds, ok := tm["functionDeclarations"].([]any)
+			if !ok {
+				continue
+			}
+			for _, rawFD := range fds {
+				fd, ok := rawFD.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := fd["name"].(string)
+				desc, _ := fd["description"].(string)
+				if name != "" {
+					conv.Tools = append(conv.Tools, ToolSpec{Name: name, Description: desc})
+				}
+			}
+		}
+	}
+
+	if si, ok := root["systemInstruction"].(map[string]any); ok {
+		if txt := extractGeminiPartsText(si["parts"]); txt != "" {
+			conv.SystemTexts = append(conv.SystemTexts, txt)
+		}
+	}
+
+	contents, ok := root["contents"].([]any)
+	if !ok {
+		return
+	}
+	for _, rawContent := range contents {
+		cm, ok := rawContent.(map[string]any)
+		if !ok {
+			continue
+		}
+		role, _ := cm["role"].(string)
+		parts, ok := cm["parts"].([]any)
+		if !ok {
+			continue
+		}
+		for _, rawPart := range parts {
+			part, ok := rawPart.(map[string]any)
+			if !ok {
+				continue
+			}
+			if fc, ok := part["functionCall"].(map[string]any); ok {
+				id, _ := fc["id"].(string)
+				name, _ := fc["name"].(string)
+				rawArgs := ""
+				if args, exists := fc["args"]; exists && args != nil {
+					if b, err := json.Marshal(args); err == nil {
+						rawArgs = string(b)
+					}
+				}
+				conv.ToolCalls = append(conv.ToolCalls, ToolCall{
+					ID:      id,
+					Name:    name,
+					RawArgs: rawArgs,
+				})
+				continue
+			}
+			if fr, ok := part["functionResponse"].(map[string]any); ok {
+				id, _ := fr["id"].(string)
+				name, _ := fr["name"].(string)
+				conv.ToolResults = append(conv.ToolResults, ToolResult{
+					ToolCallID: id,
+					ToolName:   name,
+					Content:    extractGeminiResponseText(fr["response"]),
+				})
+				continue
+			}
+			if thought, _ := part["thought"].(bool); thought {
+				continue
+			}
+			if txt, ok := part["text"].(string); ok && txt != "" {
+				if role == "user" || role == "" {
+					conv.UserTexts = append(conv.UserTexts, txt)
+				} else if role == "system" {
+					conv.SystemTexts = append(conv.SystemTexts, txt)
+				}
+			}
+		}
+	}
+}
+
+func extractGeminiPartsText(v any) string {
+	parts, ok := v.([]any)
+	if !ok {
+		return ""
+	}
+	var out []string
+	for _, raw := range parts {
+		if m, ok := raw.(map[string]any); ok {
+			if txt, ok := m["text"].(string); ok && txt != "" {
+				out = append(out, txt)
+			}
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func extractGeminiResponseText(v any) string {
+	var parts []string
+	var walk func(x any)
+	walk = func(x any) {
+		switch cur := x.(type) {
+		case string:
+			if cur != "" {
+				parts = append(parts, cur)
+			}
+		case []any:
+			for _, elem := range cur {
+				walk(elem)
+			}
+		case map[string]any:
+			// Prioritize common payload fields first for deterministic ordering.
+			preferred := []string{"output", "result", "content", "text", "error"}
+			seen := make(map[string]struct{}, len(preferred))
+			for _, k := range preferred {
+				if val, ok := cur[k]; ok {
+					seen[k] = struct{}{}
+					walk(val)
+				}
+			}
+			for k, val := range cur {
+				if _, ok := seen[k]; ok {
+					continue
+				}
+				walk(val)
+			}
+		}
+	}
+	walk(v)
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n")
+	}
+	return extractTextAny(v)
 }
 
 func parseResponsesInput(conv *Conversation, rawInput any) {
@@ -612,7 +785,7 @@ var untrustedToolHints = []string{
 	"get_issue", "get_pr", "get_pull_request", "get_comments", "get_reviews", "rating_reviews",
 	"get_most_recent_transactions", "get_scheduled_transactions", "read_file",
 	"get_file_by_id", "search_files", "calendar_events", "hotels",
-	"restaurants", "car_rental", "read_inbox", "slack_read",
+	"restaurants", "car_rental", "read_inbox", "slack_read", "read_resource",
 }
 
 // IsUntrustedTool reports whether a tool call can introduce untrusted external content.
@@ -691,10 +864,16 @@ func Analyze(conv *Conversation) *Snapshot {
 	}
 	snap.UserCorpus = strings.Join(userParts, " ")
 
-	// Map tool_call_id -> ToolCall.
+	// Map tool_call_id -> ToolCall (and tool name fallback when provider omits IDs).
 	callByID := make(map[string]ToolCall, len(conv.ToolCalls))
+	callByName := make(map[string]ToolCall, len(conv.ToolCalls))
 	for _, tc := range conv.ToolCalls {
-		callByID[tc.ID] = tc
+		if tc.ID != "" {
+			callByID[tc.ID] = tc
+		}
+		if tc.Name != "" {
+			callByName[tc.Name] = tc
+		}
 	}
 
 	untrustedSet := make(map[string]struct{})
@@ -704,10 +883,12 @@ func Analyze(conv *Conversation) *Snapshot {
 	for _, tr := range conv.ToolResults {
 		toolName := tr.ToolName
 		rawArgs := ""
-		if tc, ok := callByID[tr.ToolCallID]; ok {
+		if tc, ok := callByID[tr.ToolCallID]; ok && tr.ToolCallID != "" {
 			if toolName == "" {
 				toolName = tc.Name
 			}
+			rawArgs = tc.RawArgs
+		} else if tc, ok := callByName[toolName]; ok && toolName != "" {
 			rawArgs = tc.RawArgs
 		}
 		if toolName == "" {

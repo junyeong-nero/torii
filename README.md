@@ -9,7 +9,7 @@
 
 **Keep your machine yours. Check everything crossing the gate.**
 
-Torii is a lightweight, single-binary local security proxy for AI coding agents (`claude`, `codex`, `pi`, or any OpenAI/Anthropic-compatible client). Built with pure Go standard library and **zero external runtime dependencies**, it couples an **LLM API reverse proxy** (OAuth passthrough, request-side secret DLP, MCP tool-poisoning sanitization, and argument-provenance SSE `tool_use` gating) with a **CA-free `HTTP CONNECT` domain egress proxy** sharing one deterministic taint state.
+Torii is a lightweight, single-binary local security proxy for AI coding agents (`claude`, `codex`, `pi`, `agy`, or any OpenAI/Anthropic/Gemini-compatible client). Built with pure Go standard library and **zero external runtime dependencies**, it couples an **LLM API reverse proxy** (OAuth passthrough, request-side secret DLP, MCP tool-poisoning sanitization, and argument-provenance SSE `tool_use` gating) with a **CA-free `HTTP CONNECT` domain egress proxy** sharing one deterministic taint state.
 
 ![An animated illustration in three scenes. First, Torii redacts a GitHub token from .env before it reaches the LLM API, taints the session after fetch_issue reads an untrusted issue, and lets benign local pytest runs pass. Second, prompt-injected curl exfiltration is blocked at the LLM SSE boundary and a stealth subprocess CONNECT to evil.test is blocked by the coupled egress proxy. Third, when the agent calls api.github.com while tainted, Torii holds the stream and displays a Hold & Ask card so you can approve the host for the session.](assets/demo-overview.svg)
 
@@ -65,13 +65,14 @@ torii demo --interactive
 torii claude
 torii codex
 torii pi
+torii agy
 torii wrap -- <any-agent>
 
 # 3. Standalone dual proxy (LLM API + HTTP CONNECT egress)
 torii serve --headless
 ```
 
-### Wrapper Flags (`claude` / `codex` / `pi`)
+### Wrapper Flags (`claude` / `codex` / `pi` / `agy`)
 
 | Flag | Env Var | Description |
 | --- | --- | --- |
@@ -88,7 +89,7 @@ torii serve --headless
 
 When a tainted session attempts a gated tool call or outbound host connection, Torii holds the SSE stream (sending keepalive comments so clients never time out) and prompts you with the parsed action, rule ID, and exact untrusted provenance:
 
-- **`auto` (default):** Uses a native macOS dialog (`osascript`) when wrapping full-screen TUI agents (`torii claude` / `codex` / `pi` / `wrap`) to avoid `/dev/tty` raw-mode collisions, and colored ANSI TTY cards for standalone `torii serve`.
+- **`auto` (default):** Uses a native macOS dialog (`osascript`) when wrapping full-screen TUI agents (`torii claude` / `codex` / `pi` / `agy` / `wrap`) to avoid `/dev/tty` raw-mode collisions, and colored ANSI TTY cards for standalone `torii serve`.
 - **4 granular choices:**
   - **Deny** (default / fail-closed on timeout)
   - **Allow once**

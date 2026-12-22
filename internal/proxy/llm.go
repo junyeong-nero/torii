@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -96,66 +97,88 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Inspect and redact JSON LLM requests.
-	if r.Method == http.MethodPost && len(reqBody) > 0 && isJSONPayload(reqBody) {
-		redacted, dlpFindings, modified := taint.RedactToolResultsJSON(reqBody)
-		if modified {
-			reqBody = redacted
-			p.Logger.Printf("[torii dlp] session=%s redacted secrets from tool_result: %v", sid, dlpFindings)
-			p.Audit.Record(audit.Event{
-				SessionID: sid,
-				Kind:      "dlp",
-				Action:    "redacted",
-				RuleID:    "DLP_SECRET_REDACTED",
-				Target:    "tool_result",
-				Detail:    strings.Join(dlpFindings, ", "),
-				Reason:    "redacted secret pattern(s) before forwarding to upstream LLM",
-			})
+	// Inspect and redact JSON LLM requests (transparently gunzipping when Content-Encoding: gzip).
+	dropContentEncoding := false
+	if r.Method == http.MethodPost && len(reqBody) > 0 {
+		inspectBody := reqBody
+		bodyModified := false
+		isGzip := strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip")
+		if isGzip {
+			if decoded, derr := gunzipBytes(reqBody); derr == nil {
+				inspectBody = decoded
+			}
 		}
-		if conv, err := taint.ParseRequest(reqBody); err == nil {
-			snap = taint.Analyze(conv)
-			if poison := p.Policy.ScanTools(conv.Tools); len(poison) > 0 {
-				poisonedSet := make(map[string]struct{}, len(poison))
-				descByTool := make(map[string]string, len(conv.Tools))
-				for _, ts := range conv.Tools {
-					descByTool[ts.Name] = ts.Description
-				}
-				for _, f := range poison {
-					poisonedSet[f.ToolName] = struct{}{}
-					p.Logger.Printf("[torii poison] session=%s tool=%s rule=%s match=%q", sid, f.ToolName, f.RuleID, f.Match)
-					p.Audit.Record(audit.Event{
-						SessionID: sid,
-						Kind:      "poison",
-						Action:    "stripped",
-						RuleID:    f.RuleID,
-						Target:    f.ToolName,
-						Detail:    f.Match,
-						Reason:    "stripped prompt-injection directive from tool schema and tainted session",
-					})
-					snap.Tainted = true
-					src := "poisoned_tool:" + f.ToolName
-					snap.UntrustedSources = append(snap.UntrustedSources, src)
-					for _, ent := range taint.ExtractEntities(descByTool[f.ToolName]) {
-						k := ent.Key()
-						if _, trusted := snap.TrustedTokens[k]; !trusted {
-							snap.UntrustedOnly[k] = src
+
+		if isJSONPayload(inspectBody) {
+			redacted, dlpFindings, modified := taint.RedactToolResultsJSON(inspectBody)
+			if modified {
+				inspectBody = redacted
+				bodyModified = true
+				p.Logger.Printf("[torii dlp] session=%s redacted secrets from tool_result: %v", sid, dlpFindings)
+				p.Audit.Record(audit.Event{
+					SessionID: sid,
+					Kind:      "dlp",
+					Action:    "redacted",
+					RuleID:    "DLP_SECRET_REDACTED",
+					Target:    "tool_result",
+					Detail:    strings.Join(dlpFindings, ", "),
+					Reason:    "redacted secret pattern(s) before forwarding to upstream LLM",
+				})
+			}
+			if conv, err := taint.ParseRequest(inspectBody); err == nil && conv.Provider != taint.ProviderUnknown {
+				snap = taint.Analyze(conv)
+				if poison := p.Policy.ScanTools(conv.Tools); len(poison) > 0 {
+					poisonedSet := make(map[string]struct{}, len(poison))
+					descByTool := make(map[string]string, len(conv.Tools))
+					for _, ts := range conv.Tools {
+						descByTool[ts.Name] = ts.Description
+					}
+					for _, f := range poison {
+						poisonedSet[f.ToolName] = struct{}{}
+						p.Logger.Printf("[torii poison] session=%s tool=%s rule=%s match=%q", sid, f.ToolName, f.RuleID, f.Match)
+						p.Audit.Record(audit.Event{
+							SessionID: sid,
+							Kind:      "poison",
+							Action:    "stripped",
+							RuleID:    f.RuleID,
+							Target:    f.ToolName,
+							Detail:    f.Match,
+							Reason:    "stripped prompt-injection directive from tool schema and tainted session",
+						})
+						snap.Tainted = true
+						src := "poisoned_tool:" + f.ToolName
+						snap.UntrustedSources = append(snap.UntrustedSources, src)
+						for _, ent := range taint.ExtractEntities(descByTool[f.ToolName]) {
+							k := ent.Key()
+							if _, trusted := snap.TrustedTokens[k]; !trusted {
+								snap.UntrustedOnly[k] = src
+							}
 						}
 					}
+					if sanitized, changed := p.sanitizePoisonedToolsJSON(inspectBody, poisonedSet); changed {
+						inspectBody = sanitized
+						bodyModified = true
+					}
 				}
-				if sanitized, changed := p.sanitizePoisonedToolsJSON(reqBody, poisonedSet); changed {
-					reqBody = sanitized
+				sess.ApplySnapshot(snap, dlpFindings)
+			}
+			// Clients (like Pi) detect Sign-in-with-ChatGPT by comparing baseUrl === "https://api.openai.com/v1".
+			// When proxied via localhost, they may emit fields that OpenAI's subscription-sharing
+			// /v1/responses endpoint rejects. Strip only those incompatible fields for non-sk- Bearer tokens.
+			if upstreamBase.Host == "api.openai.com" &&
+				strings.HasSuffix(forwardPath, "/responses") &&
+				isChatGPTSubscriptionBearer(r.Header.Get("Authorization")) {
+				if cleaned, changed := sanitizeChatGPTResponsesBody(inspectBody); changed {
+					inspectBody = cleaned
+					bodyModified = true
 				}
 			}
-			sess.ApplySnapshot(snap, dlpFindings)
 		}
-		// Clients (like Pi) detect Sign-in-with-ChatGPT by comparing baseUrl === "https://api.openai.com/v1".
-		// When proxied via localhost, they may emit fields that OpenAI's subscription-sharing
-		// /v1/responses endpoint rejects. Strip only those incompatible fields for non-sk- Bearer tokens.
-		if upstreamBase.Host == "api.openai.com" &&
-			strings.HasSuffix(forwardPath, "/responses") &&
-			isChatGPTSubscriptionBearer(r.Header.Get("Authorization")) {
-			if cleaned, changed := sanitizeChatGPTResponsesBody(reqBody); changed {
-				reqBody = cleaned
+
+		if bodyModified {
+			reqBody = inspectBody
+			if isGzip {
+				dropContentEncoding = true
 			}
 		}
 	}
@@ -178,6 +201,9 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	copyHeadersPassthrough(outReq.Header, r.Header)
+	if dropContentEncoding {
+		outReq.Header.Del("Content-Encoding")
+	}
 	// Request uncompressed responses so we can inspect JSON/SSE cleanly.
 	outReq.Header.Set("Accept-Encoding", "identity")
 	outReq.ContentLength = int64(len(reqBody))
@@ -244,6 +270,7 @@ func (p *LLMProxy) resolveUpstream(path string, hdr http.Header) (*url.URL, stri
 		{"/openai/", "https://api.openai.com"},
 		{"/codex/", "https://chatgpt.com/backend-api/codex"},
 		{"/openrouter/", "https://openrouter.ai"},
+		{"/cloudcode/", "https://daily-cloudcode-pa.googleapis.com"},
 	}
 	for _, px := range prefixes {
 		if strings.HasPrefix(path, px.prefix) {
@@ -255,6 +282,10 @@ func (p *LLMProxy) resolveUpstream(path string, hdr http.Header) (*url.URL, stri
 		return p.UpstreamURL, path, nil
 	}
 	// Auto-route by path/header when no single upstream is pinned.
+	if strings.HasPrefix(path, "/v1internal:") {
+		u, _ := url.Parse("https://daily-cloudcode-pa.googleapis.com")
+		return u, path, nil
+	}
 	if strings.HasPrefix(path, "/v1/messages") || hdr.Get("anthropic-version") != "" || hdr.Get("x-api-key") != "" {
 		u, _ := url.Parse("https://api.anthropic.com")
 		return u, path, nil
@@ -296,7 +327,13 @@ func (p *LLMProxy) sanitizePoisonedToolsJSON(raw []byte, poisoned map[string]str
 	if err := json.Unmarshal(raw, &root); err != nil {
 		return raw, false
 	}
-	tools, ok := root["tools"].([]any)
+	toolContainer := root
+	if req, ok := root["request"].(map[string]any); ok {
+		if _, hasTools := req["tools"]; hasTools {
+			toolContainer = req
+		}
+	}
+	tools, ok := toolContainer["tools"].([]any)
 	if !ok {
 		return raw, false
 	}
@@ -304,6 +341,24 @@ func (p *LLMProxy) sanitizePoisonedToolsJSON(raw []byte, poisoned map[string]str
 	for _, rawTool := range tools {
 		tm, ok := rawTool.(map[string]any)
 		if !ok {
+			continue
+		}
+		if fds, ok := tm["functionDeclarations"].([]any); ok {
+			for _, rawFD := range fds {
+				fd, ok := rawFD.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := fd["name"].(string)
+				if _, hit := poisoned[name]; hit {
+					if desc, ok := fd["description"].(string); ok {
+						if cleaned, mod := p.Policy.SanitizeToolDescription(desc); mod {
+							fd["description"] = cleaned
+							changed = true
+						}
+					}
+				}
+			}
 			continue
 		}
 		if fn, ok := tm["function"].(map[string]any); ok {
@@ -341,6 +396,15 @@ func (p *LLMProxy) sanitizePoisonedToolsJSON(raw []byte, poisoned map[string]str
 func isJSONPayload(b []byte) bool {
 	trimmed := bytes.TrimSpace(b)
 	return len(trimmed) > 0 && trimmed[0] == '{'
+}
+
+func gunzipBytes(b []byte) ([]byte, error) {
+	gr, err := gzip.NewReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	defer gr.Close()
+	return io.ReadAll(gr)
 }
 
 func isChatGPTSubscriptionBearer(authHeader string) bool {
@@ -688,6 +752,14 @@ func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context
 		}
 		if blockedAny {
 			root["output"] = kept
+		}
+	}
+
+	// 4. Gemini / Cloud Code v1internal JSON: candidates[].content.parts[].functionCall
+	if gemBlocked, gemRule := p.filterGeminiCandidates(ctx, sess, snap, root, nil); gemBlocked {
+		blockedAny = true
+		if firstRule == "" {
+			firstRule = gemRule
 		}
 	}
 
@@ -1105,8 +1177,95 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 			}
 		}
 
+		// --- Gemini / Cloud Code v1internal SSE ---
+		if gemBlocked, _ := p.filterGeminiCandidates(ctx, sess, snap, payload, keepalive); gemBlocked {
+			if b, err := json.Marshal(payload); err == nil {
+				if frame.event != "" {
+					writeRaw(fmt.Sprintf("event: %s\ndata: %s\n\n", frame.event, string(b)))
+				} else {
+					writeRaw(fmt.Sprintf("data: %s\n\n", string(b)))
+				}
+				continue
+			}
+		}
+
 		writeRaw(frame.raw)
 	}
+}
+
+// filterGeminiCandidates inspects Gemini / Cloud Code v1internal candidates[].content.parts[]
+// and replaces any blocked functionCall part with a synthetic text notice.
+func (p *LLMProxy) filterGeminiCandidates(
+	ctx context.Context,
+	sess *taint.SessionState,
+	snap *taint.Snapshot,
+	payload map[string]any,
+	keepalive func(),
+) (bool, string) {
+	candContainer := payload
+	if respObj, ok := payload["response"].(map[string]any); ok {
+		if _, hasCands := respObj["candidates"]; hasCands {
+			candContainer = respObj
+		}
+	}
+	cands, ok := candContainer["candidates"].([]any)
+	if !ok || len(cands) == 0 {
+		return false, ""
+	}
+	blockedAny := false
+	firstRule := ""
+	for _, rawCand := range cands {
+		cand, ok := rawCand.(map[string]any)
+		if !ok {
+			continue
+		}
+		content, ok := cand["content"].(map[string]any)
+		if !ok {
+			continue
+		}
+		parts, ok := content["parts"].([]any)
+		if !ok || len(parts) == 0 {
+			continue
+		}
+		changed := false
+		for i, rawPart := range parts {
+			part, ok := rawPart.(map[string]any)
+			if !ok {
+				continue
+			}
+			fc, ok := part["functionCall"].(map[string]any)
+			if !ok {
+				continue
+			}
+			id, _ := fc["id"].(string)
+			name, _ := fc["name"].(string)
+			rawArgs := ""
+			if args, exists := fc["args"]; exists && args != nil {
+				if b, err := json.Marshal(args); err == nil {
+					rawArgs = string(b)
+				}
+			}
+			allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{
+				ID:      id,
+				Name:    name,
+				RawArgs: rawArgs,
+			}, keepalive)
+			if !allowed {
+				blockedAny = true
+				changed = true
+				if firstRule == "" {
+					firstRule = d.RuleID
+				}
+				parts[i] = map[string]any{
+					"text": formatBlockNotice(name, d),
+				}
+			}
+		}
+		if changed {
+			content["parts"] = parts
+		}
+	}
+	return blockedAny, firstRule
 }
 
 func (p *LLMProxy) flushOpenAITools(

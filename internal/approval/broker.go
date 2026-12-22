@@ -91,17 +91,26 @@ func SummarizeDetail(raw string) []DetailField {
 
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(raw), &obj); err == nil && len(obj) > 0 {
+		lowerObj := make(map[string]any, len(obj))
+		for k, v := range obj {
+			lk := strings.ToLower(k)
+			if _, exists := lowerObj[lk]; !exists {
+				lowerObj[lk] = v
+			}
+		}
 		priority := []struct {
 			key   string
 			label string
 		}{
 			{"command", "Command"},
+			{"commandline", "Command"},
 			{"cmd", "Command"},
 			{"script", "Script"},
 			{"to", "To"},
 			{"recipient", "Recipient"},
 			{"recipients", "Recipients"},
 			{"url", "URL"},
+			{"uri", "URI"},
 			{"endpoint", "Endpoint"},
 			{"host", "Host"},
 			{"path", "Path"},
@@ -109,13 +118,13 @@ func SummarizeDetail(raw string) []DetailField {
 			{"filepath", "Path"},
 			{"subject", "Subject"},
 			{"body", "Body"},
+			{"message", "Message"},
 			{"content", "Content"},
 			{"query", "Query"},
 		}
 		var fields []DetailField
-		seen := make(map[string]struct{})
 		for _, p := range priority {
-			v, ok := obj[p.key]
+			v, ok := lowerObj[p.key]
 			if !ok || v == nil {
 				continue
 			}
@@ -124,7 +133,6 @@ func SummarizeDetail(raw string) []DetailField {
 				continue
 			}
 			fields = append(fields, DetailField{Label: p.label, Value: s})
-			seen[p.key] = struct{}{}
 			if len(fields) >= 4 {
 				return fields
 			}

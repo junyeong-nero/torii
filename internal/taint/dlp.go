@@ -193,6 +193,67 @@ func RedactToolResultsJSON(body []byte) ([]byte, []string, bool) {
 		}
 	}
 
+	// Gemini / Cloud Code v1internal: contents[].parts[].functionResponse.response
+	var redactRecursive func(v any) (any, bool)
+	redactRecursive = func(v any) (any, bool) {
+		switch x := v.(type) {
+		case string:
+			redacted, f := RedactSecrets(x)
+			if len(f) > 0 {
+				record(f)
+				return redacted, true
+			}
+		case []any:
+			changed := false
+			for i, elem := range x {
+				if nv, ch := redactRecursive(elem); ch {
+					x[i] = nv
+					changed = true
+				}
+			}
+			return x, changed
+		case map[string]any:
+			changed := false
+			for k, val := range x {
+				if nv, ch := redactRecursive(val); ch {
+					x[k] = nv
+					changed = true
+				}
+			}
+			return x, changed
+		}
+		return v, false
+	}
+
+	if geminiRoot := unwrapGeminiRoot(root); geminiRoot != nil {
+		if contents, ok := geminiRoot["contents"].([]any); ok {
+			for _, rawContent := range contents {
+				cm, ok := rawContent.(map[string]any)
+				if !ok {
+					continue
+				}
+				parts, ok := cm["parts"].([]any)
+				if !ok {
+					continue
+				}
+				for _, rawPart := range parts {
+					part, ok := rawPart.(map[string]any)
+					if !ok {
+						continue
+					}
+					fr, ok := part["functionResponse"].(map[string]any)
+					if !ok {
+						continue
+					}
+					if v, ch := redactRecursive(fr["response"]); ch {
+						fr["response"] = v
+						modified = true
+					}
+				}
+			}
+		}
+	}
+
 	if !modified {
 		return body, nil, false
 	}

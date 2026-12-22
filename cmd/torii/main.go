@@ -46,6 +46,8 @@ func main() {
 		err = runWrappedAgent("codex", os.Args[2:])
 	case "pi":
 		err = runWrappedAgent("pi", os.Args[2:])
+	case "agy":
+		err = runWrappedAgent("agy", os.Args[2:])
 	case "wrap":
 		err = runWrap(os.Args[2:])
 	case "demo":
@@ -85,12 +87,13 @@ Usage:
   torii claude [claude args...]  Wrap Claude Code (claude.ai OAuth, API key, or OpenRouter)
   torii codex  [codex args...]   Wrap Codex CLI (ChatGPT OAuth or OPENAI_API_KEY)
   torii pi     [pi args...]      Wrap Pi (routes providers via ephemeral -e extension)
+  torii agy    [agy args...]     Wrap Antigravity CLI (routes CLOUD_CODE_URL + --no-server)
   torii wrap -- <cmd> [args...]  Wrap any coding agent with BASE_URL + HTTPS_PROXY
   torii log [flags]              Inspect persistent security audit log (~/.config/torii/audit.jsonl)
   torii policy <init|show|check|path>  Manage custom policy config (~/.config/torii/policy.json)
   torii version                  Print Torii version
 
-Wrapper flags (claude / codex / pi):
+Wrapper flags (claude / codex / pi / agy):
   --torii-headless               Fail closed without interactive prompts
   --torii-prompt <mode>          Approval UX: auto (default), dialog, tty, deny (or TORII_PROMPT)
   --torii-policy <path>          Custom policy.json path (default: ~/.config/torii/policy.json)
@@ -152,7 +155,7 @@ func runServe(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	llmAddr := fs.String("llm-addr", "127.0.0.1:8787", "listen address for the LLM API reverse proxy")
 	egressAddr := fs.String("egress-addr", "127.0.0.1:8788", "listen address for the HTTP CONNECT egress proxy")
-	upstream := fs.String("upstream", "", "default upstream LLM base URL (optional; /anthropic, /openai, /codex, /openrouter always work)")
+	upstream := fs.String("upstream", "", "default upstream LLM base URL (optional; /anthropic, /openai, /codex, /openrouter, /cloudcode always work)")
 	headless := fs.Bool("headless", false, "fail closed without interactive prompts")
 	promptMode := fs.String("prompt", "", "approval prompt mode: auto, tty, dialog, deny")
 	policyPath := fs.String("policy", "", "path to custom policy.json (default: ~/.config/torii/policy.json)")
@@ -284,6 +287,12 @@ func runWrap(args []string) error {
 }
 
 func launchChild(kind, bin string, args []string, upstream string, headless, verbose bool, promptMode, policyPath, auditPath string) error {
+	if kind == "agy" && upstream == "" {
+		if existing := strings.TrimSpace(os.Getenv("CLOUD_CODE_URL")); existing != "" {
+			upstream = existing
+		}
+	}
+
 	store := taint.NewSessionStore()
 	logger := log.New(os.Stderr, "", 0)
 	eng, auditLog, effectivePrompt, err := loadRuntimePolicyAndAudit(policyPath, auditPath, promptMode, headless, logger)
@@ -329,14 +338,17 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 
 	anthropicBase := llmBase + "/anthropic"
 	openaiBase := llmBase + "/openai/v1"
+	cloudCodeBase := llmBase + "/cloudcode"
 	if upstream != "" {
 		anthropicBase = llmBase
 		openaiBase = llmBase
+		cloudCodeBase = llmBase
 	}
 
 	envOverrides := map[string]string{
 		"ANTHROPIC_BASE_URL": anthropicBase,
 		"OPENAI_BASE_URL":    openaiBase,
+		"CLOUD_CODE_URL":     cloudCodeBase,
 		"HTTPS_PROXY":        egressBase,
 		"HTTP_PROXY":         egressBase,
 		"NO_PROXY":           "127.0.0.1,localhost",
@@ -345,6 +357,10 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 
 	finalArgs := args
 	switch kind {
+	case "agy":
+		// Run with an embedded language server so CLOUD_CODE_URL and HTTPS_PROXY apply
+		// to this session without attaching to an unproxied shared CLI server.
+		finalArgs = prepareAgyArgs(args)
 	case "codex":
 		// Route both ChatGPT OAuth subscriptions and OpenAI API-key mode through Torii
 		// without modifying ~/.codex/config.toml.
@@ -376,6 +392,28 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 
 	fmt.Fprintf(os.Stderr, "[torii ⛩️] wrapping %s (llm=%s, egress=%s, prompt=%s)\n", bin, llmBase, egressBase, activePrompt)
 	return cmd.Run()
+}
+
+func prepareAgyArgs(args []string) []string {
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if a == "--no-server" || a == "--server" ||
+			strings.HasPrefix(a, "--no-server=") || strings.HasPrefix(a, "--server=") {
+			return args
+		}
+		if !strings.HasPrefix(a, "-") {
+			if a == "server" {
+				return args
+			}
+			break
+		}
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, "--no-server")
+	out = append(out, args...)
+	return out
 }
 
 func codexOAuthLoggedIn() bool {

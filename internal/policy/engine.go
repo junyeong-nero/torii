@@ -61,6 +61,7 @@ func NewEngine(headless bool) *Engine {
 			"openrouter.ai":                     {},
 			"generativelanguage.googleapis.com": {},
 			"cloudcode-pa.googleapis.com":       {},
+			"daily-cloudcode-pa.googleapis.com": {},
 		},
 	}
 }
@@ -236,8 +237,12 @@ func normalizeShellArgs(raw string) string {
 	cmdText := raw
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(raw), &obj); err == nil {
-		for _, k := range []string{"command", "cmd", "script"} {
-			if s, ok := obj[k].(string); ok && s != "" {
+		lowerObj := make(map[string]any, len(obj))
+		for k, v := range obj {
+			lowerObj[strings.ToLower(k)] = v
+		}
+		for _, k := range []string{"command", "commandline", "cmd", "script"} {
+			if s, ok := lowerObj[k].(string); ok && s != "" {
 				cmdText = s
 				break
 			}
@@ -567,8 +572,12 @@ func checkUntrustedArgSpan(action Action, snap *taint.Snapshot, call taint.ToolC
 	if err := json.Unmarshal([]byte(call.RawArgs), &args); err != nil || len(args) == 0 {
 		return Decision{}, false
 	}
+	lowerArgs := make(map[string]any, len(args))
+	for k, v := range args {
+		lowerArgs[strings.ToLower(k)] = v
+	}
 	for _, key := range spanCheckKeys {
-		rawVal, ok := args[key]
+		rawVal, ok := lowerArgs[key]
 		if !ok {
 			continue
 		}

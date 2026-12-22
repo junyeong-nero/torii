@@ -120,3 +120,23 @@ func TestLogCLIReadSummaryJSONClear(t *testing.T) {
 		t.Fatalf("expected empty message after clear, got:\n%s", out.String())
 	}
 }
+
+func TestPrepareAgyArgs(t *testing.T) {
+	cases := []struct {
+		name string
+		in   []string
+		want []string
+	}{
+		{"empty", nil, []string{"--no-server"}},
+		{"print prompt", []string{"-p", "hi"}, []string{"--no-server", "-p", "hi"}},
+		{"already has no-server", []string{"--no-server", "-p", "hi"}, []string{"--no-server", "-p", "hi"}},
+		{"explicit server respected", []string{"--server"}, []string{"--server"}},
+		{"server subcommand untouched", []string{"server", "status"}, []string{"server", "status"}},
+	}
+	for _, tc := range cases {
+		got := prepareAgyArgs(tc.in)
+		if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}

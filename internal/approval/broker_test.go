@@ -26,6 +26,11 @@ func TestSummarizeDetailParsesCommonFields(t *testing.T) {
 		t.Fatalf("expected Command field, got: %+v", bashFields)
 	}
 
+	agyFields := SummarizeDetail(`{"CommandLine":"pytest -q","Path":"/tmp/a.txt"}`)
+	if len(agyFields) != 2 || agyFields[0].Label != "Command" || agyFields[1].Label != "Path" {
+		t.Fatalf("expected agy PascalCase fields, got: %+v", agyFields)
+	}
+
 	rawFields := SummarizeDetail(`not-json-args`)
 	if len(rawFields) != 1 || rawFields[0].Label != "Args" || rawFields[0].Value != "not-json-args" {
 		t.Fatalf("expected fallback Args field, got: %+v", rawFields)
