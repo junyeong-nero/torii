@@ -1,5 +1,10 @@
 # Torii ⛩️
 
+[![Release](https://img.shields.io/github/v/release/junyeong-nero/torii)](https://github.com/junyeong-nero/torii/releases/latest)
+[![CI](https://github.com/junyeong-nero/torii/actions/workflows/ci.yml/badge.svg)](https://github.com/junyeong-nero/torii/actions/workflows/ci.yml)
+[![Go](https://img.shields.io/badge/Go-1.24%20(stdlib%20only)-00ADD8)](https://go.dev/)
+[![License: MIT](https://img.shields.io/github/license/junyeong-nero/torii)](LICENSE)
+
 **Keep your machine yours. Check everything crossing the gate.**
 
 Torii is a lightweight, single-binary local security proxy for AI coding agents (`claude`, `codex`, `pi`, or any OpenAI/Anthropic-compatible client). Built with pure Go standard library and **zero external runtime dependencies**, it couples an **LLM API reverse proxy** (OAuth passthrough, request-side secret DLP, MCP tool-poisoning sanitization, and argument-provenance SSE `tool_use` gating) with a **CA-free `HTTP CONNECT` domain egress proxy** sharing one deterministic taint state.
@@ -28,23 +33,40 @@ Torii is a lightweight, single-binary local security proxy for AI coding agents 
 
 ---
 
-## Quick Start
+## Install & Quick Start
+
+**Option 1 — Go install** (requires Go 1.24+):
 
 ```bash
-go build -o bin/torii ./cmd/torii
+go install github.com/junyeong-nero/torii/cmd/torii@latest
+```
 
+**Option 2 — Prebuilt binaries** (`darwin/linux` × `arm64/amd64`):
+
+Download the latest archive from [GitHub Releases](https://github.com/junyeong-nero/torii/releases/latest), extract `torii`, and move it onto your `PATH`.
+
+**Option 3 — Build from source:**
+
+```bash
+git clone https://github.com/junyeong-nero/torii.git && cd torii
+go build -o bin/torii ./cmd/torii
+```
+
+### Run
+
+```bash
 # 1. Zero-API-key offline demo (or try Hold & Ask interactively)
-./bin/torii demo
-./bin/torii demo --interactive
+torii demo
+torii demo --interactive
 
 # 2. Wrap your local coding agent (preserves existing OAuth logins & API keys)
-./bin/torii claude
-./bin/torii codex
-./bin/torii pi
-./bin/torii wrap -- <any-agent>
+torii claude
+torii codex
+torii pi
+torii wrap -- <any-agent>
 
 # 3. Standalone dual proxy (LLM API + HTTP CONNECT egress)
-./bin/torii serve --headless
+torii serve --headless
 ```
 
 ### Wrapper Flags (`claude` / `codex` / `pi`)

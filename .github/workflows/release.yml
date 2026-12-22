@@ -1,0 +1,49 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Verify tests
+        run: |
+          go vet ./...
+          go test -count=1 -race ./...
+      - name: Cross-compile release archives
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+            GOOS="${target%/*}"
+            GOARCH="${target#*/}"
+            stage="dist/torii-${TAG}-${GOOS}-${GOARCH}"
+            mkdir -p "$stage"
+            CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
+              go build -trimpath -ldflags "-s -w -X main.version=${TAG}" \
+              -o "${stage}/torii" ./cmd/torii
+            cp README.md LICENSE "$stage/"
+            tar -C "$stage" -czf "dist/torii-${TAG}-${GOOS}-${GOARCH}.tar.gz" torii README.md LICENSE
+            rm -rf "$stage"
+          done
+          (cd dist && sha256sum *.tar.gz > sha256sums.txt)
+          ls -lh dist/
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.tar.gz dist/sha256sums.txt \
+            --title "Torii ${TAG}" \
+            --generate-notes

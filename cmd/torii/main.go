@@ -27,6 +27,9 @@ import (
 	"github.com/junyeong-nero/torii/internal/taint"
 )
 
+// Set at build time via -ldflags "-X main.version=v0.1.0".
+var version = "dev"
+
 func main() {
 	if len(os.Args) < 2 {
 		usage()
@@ -51,6 +54,9 @@ func main() {
 		err = runLog(os.Args[2:], os.Stdout)
 	case "policy":
 		err = runPolicy(os.Args[2:], os.Stdout)
+	case "version", "-v", "--version":
+		fmt.Printf("torii %s\n", version)
+		return
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -82,6 +88,7 @@ Usage:
   torii wrap -- <cmd> [args...]  Wrap any coding agent with BASE_URL + HTTPS_PROXY
   torii log [flags]              Inspect persistent security audit log (~/.config/torii/audit.jsonl)
   torii policy <init|show|check|path>  Manage custom policy config (~/.config/torii/policy.json)
+  torii version                  Print Torii version
 
 Wrapper flags (claude / codex / pi):
   --torii-headless               Fail closed without interactive prompts
