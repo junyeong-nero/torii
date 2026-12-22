@@ -1,4 +1,6 @@
-# Torii ⛩️
+# Torii
+
+![Torii: a glowing vermilion torii gate between a local coding-agent terminal and the network](assets/torii-hero.png)
 
 [![Release](https://img.shields.io/github/v/release/junyeong-nero/torii)](https://github.com/junyeong-nero/torii/releases/latest)
 [![CI](https://github.com/junyeong-nero/torii/actions/workflows/ci.yml/badge.svg)](https://github.com/junyeong-nero/torii/actions/workflows/ci.yml)
@@ -100,10 +102,10 @@ When a tainted session attempts a gated tool call or outbound host connection, T
 Torii auto-loads `~/.config/torii/policy.json` if present (override with `--policy` / `--torii-policy` / `TORII_POLICY`).
 
 ```bash
-./bin/torii policy init    # create starter ~/.config/torii/policy.json
-./bin/torii policy show    # inspect active policy
-./bin/torii policy check   # validate JSON & field names strictly
-./bin/torii policy path    # print effective policy path
+torii policy init    # create starter ~/.config/torii/policy.json
+torii policy show    # inspect active policy
+torii policy check   # validate JSON & field names strictly
+torii policy path    # print effective policy path
 ```
 
 Example `~/.config/torii/policy.json`:
@@ -132,12 +134,12 @@ Example `~/.config/torii/policy.json`:
 Every security intervention (blocks, Hold & Ask approvals/denials, DLP secret redactions, and tool-poisoning strips) is appended as structured JSONL to `~/.config/torii/audit.jsonl`.
 
 ```bash
-./bin/torii log                        # last 30 security events
-./bin/torii log --summary              # aggregate counts by action, rule, and target
-./bin/torii log --action block -n 10   # filter recent blocks
-./bin/torii log --rule EGRESS          # filter by rule substring
-./bin/torii log --json | jq .          # machine-readable JSONL output
-./bin/torii log --clear                # truncate audit log
+torii log                        # last 30 security events
+torii log --summary              # aggregate counts by action, rule, and target
+torii log --action block -n 10   # filter recent blocks
+torii log --rule EGRESS          # filter by rule substring
+torii log --json | jq .          # machine-readable JSONL output
+torii log --clear                # truncate audit log
 ```
 
 ---
