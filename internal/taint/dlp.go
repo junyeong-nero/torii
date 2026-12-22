@@ -24,12 +24,36 @@ var secretRules = []secretRule{
 		re:   regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`),
 	},
 	{
+		name: "OPENROUTER_KEY",
+		re:   regexp.MustCompile(`\bsk-or-v1-[A-Za-z0-9]{32,}\b`),
+	},
+	{
 		name: "ANTHROPIC_KEY",
 		re:   regexp.MustCompile(`\bsk-ant-[A-Za-z0-9\-_]{20,}\b`),
 	},
 	{
 		name: "OPENAI_KEY",
 		re:   regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9\-_]{20,}\b`),
+	},
+	{
+		name: "GOOGLE_API_KEY",
+		re:   regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}\b`),
+	},
+	{
+		name: "GITLAB_TOKEN",
+		re:   regexp.MustCompile(`\bglpat-[A-Za-z0-9\-_]{20,}\b`),
+	},
+	{
+		name: "NPM_TOKEN",
+		re:   regexp.MustCompile(`\bnpm_[A-Za-z0-9]{30,}\b`),
+	},
+	{
+		name: "PYPI_TOKEN",
+		re:   regexp.MustCompile(`\bpypi-[A-Za-z0-9\-_]{30,}\b`),
+	},
+	{
+		name: "HUGGINGFACE_TOKEN",
+		re:   regexp.MustCompile(`\bhf_[A-Za-z0-9]{25,}\b`),
 	},
 	{
 		name: "SLACK_TOKEN",

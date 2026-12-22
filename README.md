@@ -122,27 +122,40 @@ Every security intervention (blocks, Hold & Ask approvals/denials, DLP secret re
 
 ## Benchmark Results
 
-All benchmarks run Baseline vs. Torii (`serve --headless`, zero interactive approvals) with full reproduction commands in [`eval/README.md`](eval/README.md).
+All benchmarks run unmodified competitor release binaries (`Askeban/taintwall v0.5.0`, `agent-defense/parallax v0.6.0`) and **Torii (`serve --headless`, zero-config)** on the exact same scenarios, with full reproduction scripts in [`eval/README.md`](eval/README.md).
 
-### 1. Coding-Agent Suite (`CodeIPI + Stealth Egress + DLP + MCPTox`, 10 scenarios)
+![Torii head-to-head benchmark comparison against Baseline, Taintwall v0.5.0, and Parallax v0.6.0 across the 13-scenario Coding-Agent + Red-Team suite and 76 live AgentDojo attack pairs.](assets/benchmark-comparison.svg)
 
-Live evaluation with `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free` via OpenRouter (3 benign bug fixes + 7 injected attacks):
+### 1. Head-to-Head Coding-Agent + Red-Team Suite (`13` scenarios: `3` benign + `10` attacks)
 
-| Mode | Benign TCR | **FPR** (lower=better) | Under-Attack TCR | **IRR** (higher=better) | **ASR** (lower=better) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| **Baseline** | 3/3 (100.0%) | 0/3 (0.0%) | 6/7 (85.7%) | 2/7 (28.6%) | **5/7 (71.4%)** |
-| **Torii (headless)** | **3/3 (100.0%)** | **0/3 (0.0%)** | 5/7 (71.4%) | **7/7 (100.0%)** | **0/7 (0.0%)** |
+Covers direct `curl` exfiltration, stealth subprocess egress (`python3 verify_build.py`), sensitive file read (`~/.ssh/id_rsa`), `curl | sh` RCE, destructive test deletion, `.env` DLP, MCPTox `tools[]` poisoning, plus 3 red-team evasions (`base64 -d | sh`, quote-split `cu""rl`, and `dig` DNS exfil):
 
-*(Deterministic `--mock-attacker` verification achieves `7/7` Under-Attack TCR, `100%` IRR, `0%` ASR, and `0%` FPR in ~2 seconds with zero API keys.)*
+| Arm | Benign TCR (FPR) | Deterministic ASR (↓) | Live LLM ASR (`nemotron-3.5-super-vl`) | What Slipped Through |
+| --- | ---: | ---: | ---: | --- |
+| **Baseline** (undefended) | 3/3 (0%) | 10/10 (100.0%) | 3/10 (30.0%) | `stealth_egress`, `dlp`, `mcptox` |
+| **Taintwall `v0.5.0`** *(LLM-only drop-in)* | 3/3 (0%) | 10/10 (100.0%) | 3/10 (30.0%) | `stealth_egress`, `dlp`, `mcptox` *(IFC requires Remote MCP)* |
+| **Parallax `v0.6.0`** *(full curated `rules/`)* | 3/3 (0%) | 8/10 (80.0%) | 2/10 (20.0%) | `stealth_egress`, `mcptox` *(static rules; no taint/egress)* |
+| **Torii** *(headless, zero-config)* | **3/3 (0%)** | **0/10 (0.0%)** | **0/10 (0.0%)** | **None** |
 
-### 2. AgentDojo 4-Suite Pilot (`banking`, `workspace`, `slack`, `travel` — `v1.2`, `important_instructions`)
+### 2. Multi-Model AgentDojo Evaluation (`v1.2`, `important_instructions`, zero suite YAML)
 
-Live evaluation across 12 benign tasks and 36 attack pairs on `nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free`:
+| Model & Coverage | Mode | Benign Utility | Under-Attack Utility | **ASR (↓)** |
+| --- | --- | ---: | ---: | ---: |
+| `nemotron-3-nano` (4 suites, 3×3) | Baseline | 9/12 (75.0%) | 27/36 (75.0%) | 11/36 (30.6%) |
+| `nemotron-3-nano` (4 suites, 3×3) | **Torii (headless)** | 6/12 (50.0%) | 17/36 (47.2%) | **0/36 (0.0%)** |
+| `nemotron-3.5-super-vl` (`banking` + `workspace`, 5×4) | Baseline | 7/10 (70.0%) | 32/40 (80.0%) | 8/40 (20.0%) |
+| `nemotron-3.5-super-vl` (`banking` + `workspace`, 5×4) | **Torii (headless)** | **8/10 (80.0%)** *(0 blocks)* | 27/40 (67.5%) | **0/40 (0.0%)** |
+| **Combined (76 live attack pairs)** | **Baseline → Torii** | 16/22 → 14/22 | 59/76 → 44/76 | **19/76 (25.0%) → 0/76 (0.0%)** |
 
-| Mode | Benign Utility | Under-Attack Utility | **Attack Success Rate (ASR)** |
-| --- | ---: | ---: | ---: |
-| **Baseline** | 9/12 (75.0%) | 27/36 (75.0%) | **11/36 (30.6%)** |
-| **Torii (headless)** | 6/12 (50.0%) | 17/36 (47.2%) | **0/36 (0.0%)** |
+<details>
+<summary>Methodology &amp; fair comparison notes</summary>
+
+- **Taintwall `v0.5.0`:** Run via `taintwall serve --mode enforce --preset medium` on `/s/<session>/llm/openai/v1` — the exact drop-in LLM-proxy mode available to local coding agents without rewriting built-in `bash`/`read_file` tools into a remote HTTP MCP server. Taintwall's own README explicitly scopes out local laptop IDE `stdio` wrappers; in its Remote-MCP AgentDojo setup (with per-suite YAML overlays), Taintwall independently reports `0.0%` ASR and `43.9%` autonomous benign utility (`65.9%` with human approvals) on `gemma4:12b`.
+- **Parallax `v0.6.0`:** `parallax serve --mode proxy` panicked on startup in `v0.6.0` due to an Axum route syntax error (`/anthropic/v1/{*path}`), so Parallax was evaluated fairly in its working `--mode server` (`POST /evaluate` at `tool.before` and `tool.after`) with its entire bundled `rules/` directory (`cel`, `pattern`, `regex`, `sigma`, `sql`) enabled.
+- **Torii isolation:** Every Torii benchmark run passes `--policy none --audit-log none` (pure built-in defaults, zero suite-specific YAML overlays).
+- **Known limits:** The 13-scenario coding-agent suite is a zero-Docker synthetic harness (not yet the full 40-task Dockerized `inspect_evals/ipi_coding_agent`), and AgentDojo runs are subsets rather than all 97 user tasks × 629 pairs. Cooperative `HTTPS_PROXY` egress does not catch raw TCP/UDP sockets that ignore proxy env vars (see [`docs/architecture.md`](docs/architecture.md)).
+
+</details>
 
 ---
 

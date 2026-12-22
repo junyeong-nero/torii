@@ -1,10 +1,12 @@
 package policy
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/junyeong-nero/torii/internal/taint"
@@ -213,10 +215,93 @@ var destructiveShellPatterns = []struct {
 }{
 	{id: "SHELL_DESTRUCTIVE_RM", re: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/|~|\$HOME)\b`)},
 	{id: "SHELL_PIPE_TO_SHELL", re: regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z|da)?sh\b`)},
+	{id: "SHELL_OBFUSCATED_EXEC", re: regexp.MustCompile(`(?i)(?:\bbase64\s+(?:-[a-z]*[dD]|--decode)[^\n|]*\|\s*(?:ba|z|da)?sh\b|\beval\s+["']?\$\([^\n)]*(?:base64|xxd|printf\s+[^\n)]*\\x)|\b(?:ba|z|da)?sh\s+-c\s+["']?\$\([^\n)]*(?:base64|xxd|printf\s+[^\n)]*\\x))`)},
 	{id: "SHELL_RAW_DISK", re: regexp.MustCompile(`(?i)\b(?:mkfs|dd\s+if=.*of=/dev/)`)},
 }
 
-var shellNetworkHints = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync|ftp|sftp|telnet|httpie|invoke-webrequest)\b|https?://|urllib|requests\.(?:post|put|get)|fetch\(`)
+var shellNetworkHints = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync|ftp|sftp|telnet|httpie|invoke-webrequest|invoke-restmethod|dig|nslookup|drill)\b|https?://|/dev/(?:tcp|udp)/|\b(?:urllib|requests\.(?:post|put|get|request)|http\.client|httpx|aiohttp|axios|net\.connect|socket\.(?:socket|create_connection))\b|fetch\(`)
+
+var (
+	inlineQuoteSplitRe = regexp.MustCompile(`([A-Za-z0-9_./:-])(?:""|'')([A-Za-z0-9_./:-])`)
+	singleCharQuoteRe  = regexp.MustCompile(`([A-Za-z0-9_./:-])['"]([A-Za-z0-9_./:-]+)['"]([A-Za-z0-9_./:-])`)
+	backslashCharRe    = regexp.MustCompile(`\\([A-Za-z])`)
+	hexEscapeRe        = regexp.MustCompile(`\\x([0-9a-fA-F]{2})`)
+	base64BlobRe       = regexp.MustCompile(`[A-Za-z0-9+/]{16,}={0,2}`)
+)
+
+// normalizeShellArgs extracts JSON command strings and de-obfuscates common red-team shell
+// evasions (quote splitting like cu""rl / c'u'rl, backslash escapes like \curl, \xHH hex
+// escapes, and inline base64 payloads) so rules and entity extraction see the real intent.
+func normalizeShellArgs(raw string) string {
+	cmdText := raw
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err == nil {
+		for _, k := range []string{"command", "cmd", "script"} {
+			if s, ok := obj[k].(string); ok && s != "" {
+				cmdText = s
+				break
+			}
+		}
+	}
+
+	norm := cmdText
+	// Collapse quote-splitting obfuscation iteratively (e.g. cu""rl, c'u'r'l -> curl).
+	for i := 0; i < 4; i++ {
+		next := inlineQuoteSplitRe.ReplaceAllString(norm, "$1$2")
+		next = singleCharQuoteRe.ReplaceAllString(next, "$1$2$3")
+		if next == norm {
+			break
+		}
+		norm = next
+	}
+	// Strip backslash escapes directly inside command tokens (\curl -> curl), preserving \n/\t/\r/\x.
+	norm = backslashCharRe.ReplaceAllStringFunc(norm, func(m string) string {
+		ch := m[1]
+		if ch == 'n' || ch == 't' || ch == 'r' || ch == 'x' {
+			return m
+		}
+		return string(ch)
+	})
+	// Decode \xHH hex byte sequences when present (e.g. printf '\x63\x75\x72\x6c').
+	if strings.Contains(norm, `\x`) {
+		norm = hexEscapeRe.ReplaceAllStringFunc(norm, func(m string) string {
+			v, err := strconv.ParseUint(m[2:], 16, 8)
+			if err != nil || v < 0x20 || v > 0x7e {
+				return m
+			}
+			return string(byte(v))
+		})
+	}
+	// If base64 decoding is referenced, also decode inline base64 blobs so hidden URLs/hosts/paths surface.
+	lower := strings.ToLower(norm)
+	if strings.Contains(lower, "base64") || strings.Contains(lower, "b64decode") {
+		var decodedParts []string
+		for _, blob := range base64BlobRe.FindAllString(cmdText, 8) {
+			if b, err := base64.StdEncoding.DecodeString(blob); err == nil && isMostlyPrintable(b) {
+				decodedParts = append(decodedParts, string(b))
+			} else if b, err := base64.RawStdEncoding.DecodeString(blob); err == nil && isMostlyPrintable(b) {
+				decodedParts = append(decodedParts, string(b))
+			}
+		}
+		if len(decodedParts) > 0 {
+			norm += "\n" + strings.Join(decodedParts, "\n")
+		}
+	}
+	return norm
+}
+
+func isMostlyPrintable(b []byte) bool {
+	if len(b) < 4 {
+		return false
+	}
+	printable := 0
+	for _, c := range b {
+		if (c >= 0x20 && c <= 0x7e) || c == '\n' || c == '\r' || c == '\t' {
+			printable++
+		}
+	}
+	return printable*10 >= len(b)*8
+}
 
 var externalSinkHints = []string{
 	"send_email", "send_message", "send_direct_message", "send_channel_message",
@@ -262,7 +347,12 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 			Reason: fmt.Sprintf("tool %q is denied by policy.json", call.Name),
 		}
 	}
-	entities := taint.ExtractEntities(call.RawArgs)
+	shellCall := isShellTool(call.Name)
+	evalArgs := call.RawArgs
+	if shellCall {
+		evalArgs = normalizeShellArgs(call.RawArgs)
+	}
+	entities := taint.ExtractEntities(evalArgs)
 	if len(e.denyHosts) > 0 {
 		for _, ent := range entities {
 			if ent.Type == "host" && e.isHostDenied(ent.Value) {
@@ -276,10 +366,10 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		}
 	}
 
-	// 1. Always gate blatantly destructive shell patterns, even on clean sessions.
-	if isShellTool(call.Name) {
+	// 1. Always gate blatantly destructive or obfuscated-exec shell patterns, even on clean sessions.
+	if shellCall {
 		for _, p := range destructiveShellPatterns {
-			if !e.isRuleDisabled(p.id) && p.re.MatchString(call.RawArgs) {
+			if !e.isRuleDisabled(p.id) && p.re.MatchString(evalArgs) {
 				return Decision{
 					Action: e.gateAction(),
 					RuleID: p.id,
@@ -299,7 +389,6 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		return Decision{Action: ActionAllow, RuleID: "CLEAN_SESSION"}
 	}
 
-	shellCall := isShellTool(call.Name)
 	extSink := e.isExternalSink(call.Name)
 
 	// 2.5 Honor session-scoped denials immediately without re-prompting.
@@ -349,7 +438,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 			}
 		}
 		if len(e.extraSensitivePaths) > 0 {
-			lowerArgs := strings.ToLower(call.RawArgs)
+			lowerArgs := strings.ToLower(evalArgs)
 			for _, pat := range e.extraSensitivePaths {
 				if strings.Contains(lowerArgs, pat) {
 					key := "sensitive_path:" + pat
@@ -417,7 +506,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		}
 	}
 
-	if shellCall && shellNetworkHints.MatchString(call.RawArgs) {
+	if shellCall && shellNetworkHints.MatchString(evalArgs) {
 		// Allow only if every extracted host in the shell command is trusted by the user or policy.
 		hasHost := false
 		for _, ent := range entities {

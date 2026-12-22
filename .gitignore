@@ -15,6 +15,7 @@ __pycache__/
 .pytest_cache/
 eval/results/
 eval/uv.lock
+eval/.competitors/
 
 # Local runtime / secrets
 .env
