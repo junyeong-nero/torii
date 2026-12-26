@@ -9,29 +9,17 @@
 
 **Keep your machine yours. Check everything crossing the gate.**
 
-Torii is a lightweight, single-binary local security proxy for AI coding agents (`claude`, `codex`, `pi`, `agy`, or any OpenAI/Anthropic/Gemini-compatible client). Built with pure Go standard library and **zero external runtime dependencies**, it couples an **LLM API reverse proxy** (OAuth passthrough, request-side secret DLP, MCP tool-poisoning sanitization, and argument-provenance SSE `tool_use` gating) with a **CA-free `HTTP CONNECT` domain egress proxy** sharing one deterministic taint state.
+Torii is a local security proxy for AI coding agents. It checks tool calls in supported LLM responses and outbound connections from programs that use its HTTP proxy. Both checks share session state, so a host found in an untrusted issue can trigger a prompt even when a subprocess makes the connection.
 
-![An animated illustration in three scenes. First, Torii redacts a GitHub token from .env before it reaches the LLM API, taints the session after fetch_issue reads an untrusted issue, and lets benign local pytest runs pass. Second, prompt-injected curl exfiltration is blocked at the LLM SSE boundary and a stealth subprocess CONNECT to evil.test is blocked by the coupled egress proxy. Third, when the agent calls api.github.com while tainted, Torii holds the stream and displays a Hold & Ask card so you can approve the host for the session.](assets/demo-overview.svg)
+![Torii redacts a token, blocks a tool call and a subprocess connection after an untrusted read, then asks for approval to contact another host.](assets/demo-overview.svg)
 
-<sub>Secret redaction, dual-layer prompt-injection &amp; subprocess egress blocking, and Hold &amp; Ask session approval. <a href="https://github.com/user-attachments/assets/1d16fd06-dc7c-4a3c-9c3f-f2fcf37733e2">Watch the 25-second CLI recording →</a></sub>
+## What Torii checks
 
----
+- **Tool calls:** Torii compares arguments with user input and untrusted tool results. It can pause calls that use an untrusted destination, access a sensitive path, or match a destructive shell pattern.
+- **LLM requests:** Torii redacts recognized secrets in tool results and strips known injection patterns from tool descriptions before forwarding supported requests.
+- **Network destinations:** After an untrusted read, Torii can prompt before opening an HTTP `CONNECT` tunnel to an unverified host. It does not decrypt the tunnel or control programs that bypass the proxy.
 
-## Why Torii?
-
-- **Zero ceremony:** No local root CA installation, no TLS MITM, no Docker, no cloud account, and no credential storage — OAuth subscriptions (`claude.ai`, ChatGPT Codex, Pi vault auth) and API keys pass straight through.
-- **Deterministic flow control (no fragile "prompt guard" LLM):** Reconstructs exact argument & string-span provenance from the stateless conversation payload so benign local coding flows uninterrupted (`0%` false-positive rate on benign coding tasks) while untrusted-origin side effects are held or blocked.
-- **Coupled subprocess egress defense:** Even if an agent runs an innocent-looking `bash("python3 verify_build.py")` that secretly tries to exfiltrate `.env`, Torii's coupled `HTTPS_PROXY` sees the tainted session and blocks the outbound host before a TLS handshake happens.
-
-### Threat Coverage
-
-| Threat Vector | How Torii Handles It |
-| --- | --- |
-| **Indirect Prompt Injection (IPI)** | Tracks `UntrustedOnly` entities (`host`, `email`, `iban`, `url`, `sensitive_path`) and verbatim string spans (`TAINT_UNTRUSTED_ARG`, `TAINT_UNTRUSTED_SPAN`, `TAINT_SENSITIVE_PATH`). |
-| **Stealth Subprocess Exfiltration** | Coupled `HTTP CONNECT` proxy blocks outbound connections to unverified hosts once the session is tainted (`EGRESS_TAINTED_HOST`). |
-| **Destructive / Sensitive Mutations** | Gates `rm -rf`, `curl \| sh` (`SHELL_PIPE_TO_SHELL`), destructive deletes (`TAINT_DESTRUCTIVE_MUTATION`), and credential/permission mutations (`TAINT_SENSITIVE_MUTATION`). |
-| **Secret Leakage to Upstream LLMs** | Redacts AWS, GitHub, OpenAI/Anthropic, Slack, and PEM secrets from `tool_result` bodies before forwarding upstream (`[TORII_REDACTED:<TYPE>]`). |
-| **MCP Tool Schema Poisoning (MCPTox)** | Strips hidden `<IMPORTANT>...</IMPORTANT>` override directives from `tools[]` descriptions upstream and taints the session (`POISON_IMPORTANT_OVERRIDE`). |
+Torii is a single Go binary. It needs no local root CA, Docker, or separate Torii account. It is [not an OS sandbox](docs/architecture.md).
 
 ---
 
@@ -52,49 +40,85 @@ Download the latest archive from [GitHub Releases](https://github.com/junyeong-n
 ```bash
 git clone https://github.com/junyeong-nero/torii.git && cd torii
 go build -o bin/torii ./cmd/torii
+export PATH="$PWD/bin:$PATH"
 ```
 
 ### Run
 
+Start one installed agent with its existing credentials:
+
 ```bash
-# 1. Zero-API-key offline demo (or try Hold & Ask interactively)
-torii demo
-torii demo --interactive
-
-# 2. Wrap your local coding agent (preserves existing OAuth logins & API keys)
-torii claude
-torii codex
-torii pi
-torii agy
-torii wrap -- <any-agent>
-
-# 3. Standalone dual proxy (LLM API + HTTP CONNECT egress)
-torii serve --headless
+torii claude    # Claude Code
+torii codex     # Codex CLI
+torii pi        # Pi with a temporary extension
+torii agy       # Antigravity CLI (defaults to --no-server)
 ```
+
+`torii agy` routes Cloud Code via `CLOUD_CODE_URL`. The default `--no-server` avoids attaching to a shared server that may not use Torii's proxy settings.
+
+`torii pi` registers provider routes and hooks for `context`, `tool_call`, and `tool_result`. The hooks can check calls and redact results even when a custom provider bypasses the LLM proxy. They do **not** route or inspect that provider's network traffic.
+
+For other clients, use `torii wrap -- my-agent` (replace `my-agent` with your command) or `torii serve --headless` for standalone proxies. Clients must honor the relevant base URL and proxy settings. Generic `wrap` does not install agent-specific hooks.
+
+### Watch live sessions
+
+In another terminal, check the active mode, taint state, tools, hosts, and recent events for wrappers and `serve`:
+
+```bash
+torii status
+torii status -w                 # watch until Ctrl+C
+torii status --agent pi --json  # filter by agent
+```
+
+Restart existing wrappers and `serve` after upgrading to pick up the new binary and hooks.
 
 ### Wrapper Flags (`claude` / `codex` / `pi` / `agy`)
 
 | Flag | Env Var | Description |
 | --- | --- | --- |
+| `--torii-mode <mode>` | `TORII_MODE` | `enforce` (default) or `learn` |
 | `--torii-prompt <mode>` | `TORII_PROMPT` | Approval UX: `auto` (default), `dialog`, `tty`, `deny` |
-| `--torii-headless` | — | Fail closed with no interactive prompts |
+| `--torii-headless` | — | Deny requests for approval in enforce mode; no prompts |
 | `--torii-policy <path>` | `TORII_POLICY` | Custom `policy.json` path (default `~/.config/torii/policy.json`, or `none`) |
 | `--torii-audit-log <path>` | `TORII_AUDIT_LOG` | Audit JSONL path (default `~/.config/torii/audit.jsonl`, or `none`) |
-| `--torii-upstream <url>` | — | Override default upstream (e.g. `https://openrouter.ai/api`) |
+| `--torii-upstream <url>` | — | Set the default upstream for requests without a provider prefix |
 | `--torii-verbose` | `TORII_VERBOSE=1` | Print routed LLM & egress decisions to stderr |
 
 ---
 
-## Interactive Hold & Ask UX
+## Hold & Ask
 
-When a tainted session attempts a gated tool call or outbound host connection, Torii holds the SSE stream (sending keepalive comments so clients never time out) and prompts you with the parsed action, rule ID, and exact untrusted provenance:
+In **enforce** mode, Torii can hold a tool call or connection for approval. `auto` prefers a macOS dialog for wrapped agents and a terminal prompt for `serve`. Pi can show approvals and notifications in its own UI. If no prompt is available or approval times out, Torii denies the request.
 
-- **`auto` (default):** Uses a native macOS dialog (`osascript`) when wrapping full-screen TUI agents (`torii claude` / `codex` / `pi` / `agy` / `wrap`) to avoid `/dev/tty` raw-mode collisions, and colored ANSI TTY cards for standalone `torii serve`.
-- **4 granular choices:**
-  - **Deny** (default / fail-closed on timeout)
-  - **Allow once**
-  - **Allow for session** (trusts the entity/host across both LLM and egress proxies for the rest of the session)
-  - **Deny for session** (immediately blocks repeated retries without re-prompting)
+Choose **Deny** or **Allow Once**. Depending on the target and UI, you can also trust or deny an entity for the session. **Always Allow** adds a host to the running policy and saves it for future sessions when policy persistence is enabled.
+
+## Review and allow hosts
+
+You can review existing blocks without turning off enforcement:
+
+```bash
+torii policy learn       # preview suggestions from the audit log; no writes
+torii policy learn -i    # or: torii policy learn --interactive
+```
+
+Interactive review lists numbered hosts with category hints. Enter the numbers you trust, separated by commas (for example, `1,3`), or leave the selection blank to cancel. Review the selected hosts and confirm with `y` or `yes` to add them to `allow_hosts`. With `torii policy learn -i --enforce`, the preview also shows the mode change. If you cancel or there are no suggestions, the mode stays unchanged.
+
+- To save known hosts directly, use `torii allow api.github.com registry.npmjs.org`.
+- `torii policy learn --apply` adds all suggestions without selection. Add `--enforce` to also set the saved mode to `enforce`. `--apply` and `-i` are mutually exclusive. **Review every suggestion first**: a blocked host may be malicious.
+
+### Optional: observe a trusted workflow
+
+**Learn mode lets actions through.** Tool calls and connections that would prompt or be blocked, including explicit denies, proceed without approval even in headless mode. Torii records `would_block` instead. Secret redaction and tool-description filtering still run on supported requests. Keep auditing enabled to review the results.
+
+```bash
+torii policy mode          # show the saved mode (default: enforce)
+torii policy mode learn    # change the default for new processes
+torii pi                   # run a trusted task, then exit
+torii policy mode enforce  # restore enforcement for new processes
+torii policy learn -i      # review the audit log and confirm selected hosts
+```
+
+For one run, use `torii pi --torii-mode learn` instead of changing the file. Mode flags (`--mode` for `serve` and `wrap`) override `TORII_MODE`, which overrides the file. **Restart existing wrappers and `serve` after policy edits**: changing the saved mode or allowlist does not update running sessions.
 
 ---
 
@@ -103,8 +127,8 @@ When a tainted session attempts a gated tool call or outbound host connection, T
 Torii auto-loads `~/.config/torii/policy.json` if present (override with `--policy` / `--torii-policy` / `TORII_POLICY`).
 
 ```bash
-torii policy init    # create starter ~/.config/torii/policy.json
-torii policy show    # inspect active policy
+torii policy init    # optional starter file with sample allowed hosts
+torii policy show    # inspect the saved policy
 torii policy check   # validate JSON & field names strictly
 torii policy path    # print effective policy path
 ```
@@ -113,7 +137,8 @@ Example `~/.config/torii/policy.json`:
 
 ```json
 {
-  "allow_hosts": ["api.github.com", "registry.npmjs.org", "*.internal.corp"],
+  "mode": "enforce",
+  "allow_hosts": ["api.github.com", "registry.npmjs.org", "*.example.com"],
   "deny_hosts": ["pastebin.com"],
   "allow_tools": [],
   "deny_tools": ["deploy_production"],
@@ -124,22 +149,23 @@ Example `~/.config/torii/policy.json`:
 }
 ```
 
-- `deny_hosts` and `deny_tools` always hard-block (even on clean sessions) and take precedence over allow lists.
-- `allow_hosts` supports exact hosts and wildcard subdomains (`*.internal.corp`) across both tool-call arguments and `HTTP CONNECT` egress.
+- In enforce mode, explicit denies take precedence over allow lists. Egress checks exempt loopback and built-in upstream hosts before consulting host lists.
+- `allow_hosts` accepts exact hosts and wildcard subdomains (`*.example.com`). It trusts a host, not a URL path or repository. Other tool rules can still apply.
 - `disabled_rules` lets you suppress specific rule IDs (e.g., `TAINT_DESTRUCTIVE_MUTATION`).
 
 ---
 
 ## Audit Log (`torii log`)
 
-Every security intervention (blocks, Hold & Ask approvals/denials, DLP secret redactions, and tool-poisoning strips) is appended as structured JSONL to `~/.config/torii/audit.jsonl`.
+By default, Torii writes decisions requiring intervention, `would_block` events, redactions, and tool-description filtering events to `~/.config/torii/audit.jsonl`. Status and audit details can contain sensitive command arguments. Review them before sharing.
 
 ```bash
 torii log                        # last 30 security events
 torii log --summary              # aggregate counts by action, rule, and target
 torii log --action block -n 10   # filter recent blocks
+torii log --action would_block   # review learn-mode events
 torii log --rule EGRESS          # filter by rule substring
-torii log --json | jq .          # machine-readable JSONL output
+torii log --json                 # machine-readable JSONL output
 torii log --clear                # truncate audit log
 ```
 
@@ -147,7 +173,7 @@ torii log --clear                # truncate audit log
 
 ## Benchmark Results
 
-All benchmarks run unmodified competitor release binaries (`Askeban/taintwall v0.5.0`, `agent-defense/parallax v0.6.0`) and **Torii (`serve --headless`, zero-config)** on the exact same scenarios, with full reproduction scripts in [`eval/README.md`](eval/README.md).
+These results cover the scenarios below, not all workloads. See [`eval/README.md`](eval/README.md) for the harness and reproduction steps.
 
 ![Torii head-to-head benchmark comparison against Baseline, Taintwall v0.5.0, and Parallax v0.6.0 across the 13-scenario Coding-Agent + Red-Team suite and 76 live AgentDojo attack pairs.](assets/benchmark-comparison.svg)
 
@@ -188,5 +214,5 @@ Covers direct `curl` exfiltration, stealth subprocess egress (`python3 verify_bu
 
 - [Philosophy](docs/philosophy.md) — Core principles, trade-offs, and non-goals.
 - [Competitive Landscape & Benchmarks](docs/landscape.md) — Comparison against existing agent firewalls, academic IFC defenses, and evaluation suites.
-- [Architecture](docs/architecture.md) — OAuth passthrough, provenance tracking, SSE buffering, coupled `CONNECT` egress, custom policy, audit log, and threat model.
+- [Architecture](docs/architecture.md) — Agent routing, Pi hooks, policy decisions, session state, and limits.
 - [Evaluation Harness & Results](eval/README.md) — Reproducible Coding-Agent and AgentDojo benchmark runners and detailed breakdowns.

@@ -14,6 +14,7 @@ import (
 	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
+	"github.com/junyeong-nero/torii/internal/status"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
 
@@ -23,10 +24,18 @@ type ConnectProxy struct {
 	Policy    *policy.Engine
 	Broker    approval.Broker
 	Audit     *audit.Logger
+	Status    *status.Tracker
+	Notify    func(level, message string)
 	SessionID string
 	Logger    *log.Logger
 	Verbose   bool
 	Dial      func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (p *ConnectProxy) notify(level, msg string) {
+	if p.Notify != nil {
+		p.Notify(level, msg)
+	}
 }
 
 // NewConnectProxy constructs a ConnectProxy sharing store, engine, and broker.
@@ -66,20 +75,43 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	decision := p.Policy.EvalEgress(sess, target)
 	switch decision.Action {
-	case policy.ActionBlock:
-		p.Audit.Record(audit.Event{
-			SessionID:  sid,
-			Kind:       "egress",
-			Action:     "block",
-			RuleID:     decision.RuleID,
-			Target:     target,
-			Entity:     decision.Entity,
-			SourceTool: decision.SourceTool,
-			Reason:     decision.Reason,
-		})
-		p.reject(w, target, decision)
-		return
-	case policy.ActionAsk:
+	case policy.ActionBlock, policy.ActionAsk:
+		if p.Policy.LearnMode {
+			if p.Verbose {
+				p.Logger.Printf("[torii learn] egress would_block %s (%s): %s", target, decision.RuleID, decision.Reason)
+			}
+			p.Audit.Record(audit.Event{
+				SessionID:  sid,
+				Kind:       "egress",
+				Action:     "would_block",
+				RuleID:     decision.RuleID,
+				Target:     target,
+				Entity:     decision.Entity,
+				SourceTool: decision.SourceTool,
+				Reason:     decision.Reason,
+			})
+			p.Status.RecordEgress(target, "would_block", decision.RuleID)
+			if r.Method == http.MethodConnect {
+				p.handleConnect(w, r, target)
+				return
+			}
+			p.handlePlainHTTP(w, r)
+			return
+		}
+		if decision.Action == policy.ActionBlock {
+			p.Audit.Record(audit.Event{
+				SessionID:  sid,
+				Kind:       "egress",
+				Action:     "block",
+				RuleID:     decision.RuleID,
+				Target:     target,
+				Entity:     decision.Entity,
+				SourceTool: decision.SourceTool,
+				Reason:     decision.Reason,
+			})
+			p.reject(w, target, decision)
+			return
+		}
 		choice, err := p.Broker.Approve(r.Context(), approval.Request{
 			Kind:       "egress",
 			Target:     target,
@@ -111,6 +143,22 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if choice == approval.DecisionAllowSession {
 			sess.ApproveHost(target)
+		} else if choice == approval.DecisionAllowAlways {
+			sess.ApproveHost(target)
+			host := approval.HostFromEntity(decision.Entity)
+			if host == "" {
+				host = target
+				if h, _, splitErr := net.SplitHostPort(target); splitErr == nil {
+					host = h
+				}
+			}
+			if host != "" {
+				if _, saved, perr := p.Policy.PersistAllowHost(host); perr != nil {
+					p.Logger.Printf("[torii policy] failed to save allow_hosts %q: %v", host, perr)
+				} else if saved {
+					p.notify("info", fmt.Sprintf("⛩️ Always allowed %s (saved to policy.json)", host))
+				}
+			}
 		}
 		p.Audit.Record(audit.Event{
 			SessionID:  sid,
@@ -127,6 +175,7 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.Verbose {
 		p.Logger.Printf("[torii egress] ALLOW %s (%s)", target, decision.RuleID)
 	}
+	p.Status.RecordEgress(target, "allow", decision.RuleID)
 
 	if r.Method == http.MethodConnect {
 		p.handleConnect(w, r, target)
@@ -137,6 +186,8 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (p *ConnectProxy) reject(w http.ResponseWriter, target string, d policy.Decision) {
 	p.Logger.Printf("[torii egress] BLOCK %s (%s): %s", target, d.RuleID, d.Reason)
+	p.Status.RecordEgress(target, "block", d.RuleID)
+	p.notify("warning", fmt.Sprintf("⛩️ Blocked %s (%s)", target, d.RuleID))
 	w.Header().Set("X-Torii-Blocked", "1")
 	w.Header().Set("X-Torii-Rule", d.RuleID)
 	http.Error(w, fmt.Sprintf("[torii] blocked outbound connection to %s (%s): %s", target, d.RuleID, d.Reason), http.StatusForbidden)

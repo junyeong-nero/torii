@@ -16,8 +16,10 @@ const macOSDialogScript = `on run argv
 	set dlgTitle to item 1 of argv
 	set dlgBody to item 2 of argv
 	set dlgTimeout to (item 3 of argv) as integer
-	set allowSession to (item 4 of argv)
-	if allowSession is "1" then
+	set mode to (item 4 of argv)
+	if mode is "host" then
+		display dialog dlgBody with title dlgTitle buttons {"Deny", "Always Allow", "Allow Once"} default button "Deny" cancel button "Deny" with icon caution giving up after dlgTimeout
+	else if mode is "session" then
 		display dialog dlgBody with title dlgTitle buttons {"Deny", "Trust Session", "Allow Once"} default button "Deny" cancel button "Deny" with icon caution giving up after dlgTimeout
 	else
 		display dialog dlgBody with title dlgTitle buttons {"Deny", "Allow Once"} default button "Deny" cancel button "Deny" with icon caution giving up after dlgTimeout
@@ -36,12 +38,39 @@ func IsDialogAvailable() bool {
 	return err == nil
 }
 
+// isMacOSScreenLocked returns true when the macOS GUI console screen is locked or inactive,
+// so remote sessions (e.g. Ovis mobile / background daemons) fail fast instead of hanging
+// on an invisible desktop dialog.
+func isMacOSScreenLocked(ctx context.Context) bool {
+	if runtime.GOOS != "darwin" {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(cctx, "ioreg", "-n", "Root", "-d1").Output()
+	if err != nil {
+		return false
+	}
+	return parseIORegScreenLocked(string(out))
+}
+
+func parseIORegScreenLocked(out string) bool {
+	if strings.Contains(out, `"CGSSessionScreenIsLocked"=Yes`) || strings.Contains(out, `CGSSessionScreenIsLocked = 1`) {
+		return true
+	}
+	if strings.Contains(out, `"kCGSSessionOnConsoleKey"=No`) && !strings.Contains(out, `"kCGSSessionOnConsoleKey"=Yes`) {
+		return true
+	}
+	return false
+}
+
 // DialogBroker shows a native macOS dialog via osascript so wrapped full-screen TUI
 // agents (claude, codex, pi) never suffer /dev/tty raw-mode collisions.
 type DialogBroker struct {
-	mu      sync.Mutex
-	Timeout time.Duration
-	runCmd  func(ctx context.Context, args []string) (string, error)
+	mu           sync.Mutex
+	Timeout      time.Duration
+	runCmd       func(ctx context.Context, args []string) (string, error)
+	screenLocked func(ctx context.Context) bool
 }
 
 // NewDialogBroker returns a macOS native dialog broker if available, otherwise nil.
@@ -50,8 +79,9 @@ func NewDialogBroker() *DialogBroker {
 		return nil
 	}
 	return &DialogBroker{
-		Timeout: DefaultTimeout,
-		runCmd:  execOsaScript,
+		Timeout:      DefaultTimeout,
+		runCmd:       execOsaScript,
+		screenLocked: isMacOSScreenLocked,
 	}
 }
 
@@ -64,6 +94,10 @@ func execOsaScript(ctx context.Context, args []string) (string, error) {
 func (b *DialogBroker) Approve(ctx context.Context, req Request) (Decision, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+
+	if b.screenLocked != nil && b.screenLocked(ctx) {
+		return DecisionDeny, nil
+	}
 
 	timeout := req.Timeout
 	if timeout <= 0 {
@@ -79,13 +113,15 @@ func (b *DialogBroker) Approve(ctx context.Context, req Request) (Decision, erro
 
 	title := fmt.Sprintf("torii ⛩️ Hold & Ask (%s)", req.Kind)
 	body := formatDialogBody(req)
-	allowSession := "0"
-	if req.Entity != "" {
-		allowSession = "1"
+	mode := "once"
+	if HostFromEntity(req.Entity) != "" {
+		mode = "host"
+	} else if req.Entity != "" {
+		mode = "session"
 	}
 
 	// Pass all untrusted request fields via argv so AppleScript injection is impossible.
-	args := []string{"-e", macOSDialogScript, "--", title, body, strconv.Itoa(secs), allowSession}
+	args := []string{"-e", macOSDialogScript, "--", title, body, strconv.Itoa(secs), mode}
 
 	waitCtx, cancel := context.WithTimeout(ctx, timeout+5*time.Second)
 	defer cancel()
@@ -103,7 +139,7 @@ func (b *DialogBroker) Approve(ctx context.Context, req Request) (Decision, erro
 	if err != nil {
 		return DecisionDeny, nil
 	}
-	return parseDialogOutput(out, req.Entity != ""), nil
+	return parseDialogOutput(out, req.Entity != "", HostFromEntity(req.Entity) != ""), nil
 }
 
 func formatDialogBody(req Request) string {
@@ -125,12 +161,15 @@ func formatDialogBody(req Request) string {
 	return strings.TrimSpace(sb.String())
 }
 
-func parseDialogOutput(out string, allowSession bool) Decision {
+func parseDialogOutput(out string, allowSession, allowAlways bool) Decision {
 	if strings.Contains(out, "gave up:true") {
 		return DecisionDeny
 	}
 	if strings.Contains(out, "button returned:Allow Once") {
 		return DecisionAllowOnce
+	}
+	if allowAlways && strings.Contains(out, "button returned:Always Allow") {
+		return DecisionAllowAlways
 	}
 	if allowSession && strings.Contains(out, "button returned:Trust Session") {
 		return DecisionAllowSession

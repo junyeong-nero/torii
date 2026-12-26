@@ -9,15 +9,18 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"unicode"
 
+	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
 )
 
-func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag string, headless bool, logger *log.Logger) (*policy.Engine, *audit.Logger, string, error) {
+func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag, modeFlag string, headless bool, logger *log.Logger) (*policy.Engine, *audit.Logger, string, error) {
 	eng := policy.NewEngine(headless)
 
 	policyPath, explicitPolicy := policy.ResolveConfigPath(policyFlag)
+	eng.SetPolicyPath(policyPath)
 	cfg, loaded, err := policy.LoadConfig(policyPath, explicitPolicy)
 	if err != nil {
 		return nil, nil, "", err
@@ -25,9 +28,24 @@ func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag string, headles
 	if loaded {
 		eng.ApplyConfig(cfg)
 		if logger != nil {
-			logger.Printf("[torii policy] loaded %s (allow_hosts=%d deny_hosts=%d allow_tools=%d deny_tools=%d disabled_rules=%d)",
-				policyPath, len(cfg.AllowHosts), len(cfg.DenyHosts), len(cfg.AllowTools), len(cfg.DenyTools), len(cfg.DisabledRules))
+			logger.Printf("[torii policy] loaded %s (mode=%s allow_hosts=%d deny_hosts=%d allow_tools=%d deny_tools=%d disabled_rules=%d)",
+				policyPath, effectiveModeLabel(eng.LearnMode), len(cfg.AllowHosts), len(cfg.DenyHosts), len(cfg.AllowTools), len(cfg.DenyTools), len(cfg.DisabledRules))
 		}
+	}
+
+	modeVal := strings.ToLower(strings.TrimSpace(modeFlag))
+	if modeVal == "" {
+		modeVal = strings.ToLower(strings.TrimSpace(os.Getenv("TORII_MODE")))
+	}
+	switch modeVal {
+	case "":
+		// keep value loaded from policy.json (default enforce)
+	case "enforce":
+		eng.LearnMode = false
+	case "learn", "observe", "audit":
+		eng.LearnMode = true
+	default:
+		return nil, nil, "", fmt.Errorf("invalid mode %q (want enforce or learn)", modeVal)
 	}
 
 	effectivePrompt := strings.TrimSpace(promptFlag)
@@ -42,6 +60,13 @@ func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag string, headles
 	}
 
 	return eng, auditLog, effectivePrompt, nil
+}
+
+func effectiveModeLabel(learn bool) string {
+	if learn {
+		return "learn"
+	}
+	return "enforce"
 }
 
 func runLog(args []string, out io.Writer) error {
@@ -173,9 +198,11 @@ func formatActionBadge(action string, color bool) string {
 	switch strings.ToLower(action) {
 	case "block", "deny_session":
 		return "\x1b[1;31m" + label + "\x1b[0m"
+	case "would_block":
+		return "\x1b[1;34m" + label + "\x1b[0m"
 	case "redacted", "stripped":
 		return "\x1b[1;33m" + label + "\x1b[0m"
-	case "allow_once", "allow_session":
+	case "allow_once", "allow_session", "allow_always":
 		return "\x1b[1;32m" + label + "\x1b[0m"
 	default:
 		return "\x1b[1;36m" + label + "\x1b[0m"
@@ -223,6 +250,10 @@ func printSortedCounts(out io.Writer, title string, counts map[string]int, maxIt
 }
 
 func runPolicy(args []string, out io.Writer) error {
+	return runPolicyWithInput(args, os.Stdin, out)
+}
+
+func runPolicyWithInput(args []string, in io.Reader, out io.Writer) error {
 	sub := "show"
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -233,7 +264,15 @@ func runPolicy(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("policy "+sub, flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	filePath := fs.String("file", "", "policy config file path (default: ~/.config/torii/policy.json)")
+	auditFile := fs.String("audit-log", "", "audit JSONL log path (for learn; default: ~/.config/torii/audit.jsonl)")
 	force := fs.Bool("force", false, "overwrite existing policy file (for init)")
+	var learn learnOptions
+	fs.BoolVar(&learn.apply, "apply", false, "write suggested allow_hosts to policy.json (for learn)")
+	fs.BoolVar(&learn.enforce, "enforce", false, "also switch mode to enforce when saving learned hosts")
+	if sub == "learn" {
+		fs.BoolVar(&learn.interactive, "interactive", false, "select and confirm hosts before saving")
+		fs.BoolVar(&learn.interactive, "i", false, "shorthand for --interactive")
+	}
 	if err := fs.Parse(rest); err != nil {
 		return fmt.Errorf("torii policy %s: %w", sub, err)
 	}
@@ -289,9 +328,215 @@ func runPolicy(args []string, out io.Writer) error {
 			len(cfg.ExtraExternalSinks), len(cfg.ExtraSensitivePaths), len(cfg.DisabledRules))
 		return nil
 
+	case "mode":
+		if path == "" {
+			return fmt.Errorf("policy path is disabled (TORII_POLICY=none); pass --file <path>")
+		}
+		if fs.NArg() == 0 {
+			cfg, _, err := policy.LoadConfig(path, false)
+			if err != nil {
+				return err
+			}
+			m := cfg.Mode
+			if m == "" {
+				m = "enforce"
+			}
+			fmt.Fprintf(out, "mode: %s (%s)\n", m, path)
+			return nil
+		}
+		targetMode := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		if err := policy.SetModeInFile(path, targetMode); err != nil {
+			return err
+		}
+		if targetMode == "observe" || targetMode == "audit" {
+			targetMode = "learn"
+		}
+		fmt.Fprintf(out, "set mode=%s in %s\n", targetMode, path)
+		return nil
+
+	case "learn":
+		if fs.NArg() != 0 {
+			return fmt.Errorf("torii policy learn: unexpected argument %q", fs.Arg(0))
+		}
+		if learn.interactive && learn.apply {
+			return fmt.Errorf("torii policy learn: --interactive (-i) and --apply cannot be combined")
+		}
+		return runPolicyLearn(path, *auditFile, learn, in, out)
+
 	default:
-		return fmt.Errorf("unknown policy subcommand %q (want: show, init, check, path)", sub)
+		return fmt.Errorf("unknown policy subcommand %q (want: show, init, check, path, mode, learn)", sub)
 	}
+}
+
+type learnOptions struct {
+	apply, enforce, interactive bool
+}
+
+type learnedHost struct {
+	name  string
+	count int
+}
+
+func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reader, out io.Writer) error {
+	cfg, _, err := policy.LoadConfig(policyPath, false)
+	if err != nil {
+		return err
+	}
+	auditPath := audit.ResolvePath(auditFlag, cfg.AuditLog)
+	if auditPath == "" {
+		return fmt.Errorf("audit logging is disabled; pass --audit-log <path>")
+	}
+	events, err := audit.ReadEvents(auditPath, audit.Filter{})
+	if err != nil {
+		return err
+	}
+
+	eng := policy.NewEngine(true)
+	eng.ApplyConfig(cfg)
+
+	deniedHosts := make(map[string]bool)
+	hostCounts := make(map[string]int)
+	otherRuleCounts := make(map[string]int)
+	totalInspected := 0
+
+	for _, ev := range events {
+		if ev.Action != "would_block" && ev.Action != "block" && ev.Action != "deny_session" && ev.Action != "deny" {
+			continue
+		}
+		totalInspected++
+		rawHost := ev.Target
+		if ev.Kind != "egress" {
+			if strings.IndexFunc(ev.Entity, unicode.IsControl) >= 0 {
+				continue
+			}
+			rawHost = approval.HostFromEntity(ev.Entity)
+		}
+		if rawHost == "" {
+			key := ev.RuleID + " (" + ev.Target + ")"
+			if strings.IndexFunc(key, func(r rune) bool { return !unicode.IsPrint(r) }) == -1 {
+				otherRuleCounts[key]++
+			}
+			continue
+		}
+		host := normalizeLearnHost(rawHost)
+		if host == "" {
+			continue
+		}
+		if isExplicitHostDenial(ev) {
+			deniedHosts[host] = true
+		}
+		hostCounts[host]++
+	}
+
+	hosts := make([]learnedHost, 0, len(hostCounts))
+	for h, c := range hostCounts {
+		// With no session, only hosts not covered by policy or built-ins reach EGRESS_NO_SESSION.
+		if deniedHosts[h] || eng.EvalEgress(nil, h).RuleID != "EGRESS_NO_SESSION" {
+			continue
+		}
+		hosts = append(hosts, learnedHost{h, c})
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		if hosts[i].count != hosts[j].count {
+			return hosts[i].count > hosts[j].count
+		}
+		return hosts[i].name < hosts[j].name
+	})
+
+	fmt.Fprintf(out, "Torii Policy Learn (%s)\n", auditPath)
+	fmt.Fprintf(out, "  Reviewed %d blocked/would_block events\n", totalInspected)
+
+	if len(hosts) == 0 {
+		fmt.Fprintln(out, "\nNo new host allowlist suggestions found.")
+	} else if !opts.interactive {
+		fmt.Fprintln(out, "\nSuggested allow_hosts:")
+		for _, it := range hosts {
+			fmt.Fprintf(out, "  %-32s %dx\n", it.name, it.count)
+		}
+	}
+
+	if len(otherRuleCounts) > 0 {
+		printSortedCounts(out, "Other non-host events (review manually)", otherRuleCounts, 10)
+	}
+
+	if opts.apply || opts.interactive {
+		if policyPath == "" {
+			return fmt.Errorf("policy path is disabled; pass --file <path>")
+		}
+		if opts.interactive {
+			hosts, err = reviewLearnHosts(in, out, policyPath, hosts, opts.enforce)
+			if err != nil || len(hosts) == 0 {
+				return err
+			}
+		}
+		addedCount := 0
+		for _, it := range hosts {
+			added, err := policy.AddAllowHostToFile(policyPath, it.name)
+			if err != nil {
+				return err
+			}
+			if added {
+				addedCount++
+			}
+		}
+		fmt.Fprintf(out, "\nApplied %d host(s) to %s\n", addedCount, policyPath)
+		if opts.enforce {
+			if err := policy.SetModeInFile(policyPath, "enforce"); err != nil {
+				return err
+			}
+			fmt.Fprintf(out, "Switched mode to enforce in %s\n", policyPath)
+		}
+		return nil
+	}
+
+	if len(hosts) > 0 {
+		fmt.Fprintln(out, "\nNext steps:")
+		fmt.Fprintln(out, "  Review and select hosts:        torii policy learn -i")
+		fmt.Fprintln(out, "  Apply all suggestions:          torii policy learn --apply")
+		fmt.Fprintln(out, "  Apply and switch to enforce:    torii policy learn --apply --enforce")
+		fmt.Fprintln(out, "  Or allow selectively:           torii allow <host>")
+	}
+	return nil
+}
+
+func runAllow(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("allow", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	filePath := fs.String("file", "", "policy.json path (default: ~/.config/torii/policy.json)")
+	if err := fs.Parse(args); err != nil {
+		return fmt.Errorf("torii allow: %w", err)
+	}
+	hosts := fs.Args()
+	if len(hosts) == 0 {
+		return fmt.Errorf("usage: torii allow [--file <path>] <host> [<host2>...]")
+	}
+	path, _ := policy.ResolveConfigPath(*filePath)
+	if path == "" {
+		return fmt.Errorf("policy config disabled (TORII_POLICY=none); pass --file <path>")
+	}
+	for _, h := range hosts {
+		h = strings.TrimSpace(h)
+		if h == "" {
+			continue
+		}
+		// Strip scheme/path if user pasted a URL like https://github.com/org/repo.
+		if idx := strings.Index(h, "://"); idx != -1 {
+			h = h[idx+3:]
+		}
+		if idx := strings.IndexAny(h, "/:"); idx != -1 {
+			h = h[:idx]
+		}
+		added, err := policy.AddAllowHostToFile(path, h)
+		if err != nil {
+			return err
+		}
+		if added {
+			fmt.Fprintf(out, "allowed %s in %s\n", strings.ToLower(h), path)
+		} else {
+			fmt.Fprintf(out, "already allowed: %s (%s)\n", strings.ToLower(h), path)
+		}
+	}
+	return nil
 }
 
 func flagPassed(fs *flag.FlagSet, name string) bool {

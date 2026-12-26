@@ -1,0 +1,197 @@
+package main
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/junyeong-nero/torii/internal/audit"
+	"github.com/junyeong-nero/torii/internal/policy"
+)
+
+func learnTestFiles(t *testing.T, config string, events ...audit.Event) (string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "policy.json")
+	if config != "" {
+		if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	logPath := filepath.Join(dir, "audit.jsonl")
+	log, err := audit.Open(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ev := range events {
+		log.Record(ev)
+	}
+	return path, logPath
+}
+
+func TestLearnHostCategory(t *testing.T) {
+	for category, hosts := range map[string][]string{
+		"browser/background noise": {
+			"firefox-portal-detection.com", "firefox-settings-attachments.cdn.mozilla.net", "push.services.mozilla.com",
+			"incoming.telemetry.mozilla.org", "images.unsplash.com", "a0.muscache.com", "app.posthog.com",
+			"cdn.tailwindcss.com", "fonts.gstatic.com", "api.dicebear.com",
+		},
+		"dev infra": {
+			"pi.dev", "gist.github.com", "gist.githubusercontent.com", "auth.docker.io",
+			"production.cloudfront.docker.com", "mcp.exa.ai", "registry.npmjs.org", "pypi.org",
+		},
+		"unknown": {"evilgithub.com", "api.github.com.example.org", "nottelemetry.mozilla.org", "203.0.113.2"},
+	} {
+		for _, host := range hosts {
+			if got := learnHostCategory(host); got != category {
+				t.Errorf("learnHostCategory(%q) = %q, want %q", host, got, category)
+			}
+		}
+	}
+}
+
+func TestPolicyLearnDryRun(t *testing.T) {
+	path, log := learnTestFiles(t, "", audit.Event{Kind: "egress", Action: "block", Target: "example.org:443"})
+	var out bytes.Buffer
+	if err := runPolicy([]string{"learn", "--file", path, "--audit-log", log}, &out); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	review, apply := strings.Index(text, "torii policy learn -i"), strings.Index(text, "torii policy learn --apply")
+	if !strings.Contains(text, "example.org") || review < 0 || apply <= review || strings.Contains(text, "Save these changes?") {
+		t.Fatalf("unexpected dry run: %s", text)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unexpected policy file, stat err=%v", err)
+	}
+}
+
+func TestPolicyLearnInteractive(t *testing.T) {
+	for _, tc := range []struct {
+		flag, confirmation, mode string
+	}{
+		{"-i", "y", "learn"},
+		{"--interactive", "YES", "enforce"},
+	} {
+		t.Run(tc.flag, func(t *testing.T) {
+			path, log := learnTestFiles(t, `{"mode":"learn","allow_hosts":["existing.test"],"deny_tools":["bash"]}`,
+				audit.Event{Kind: "egress", Action: "block", Target: "incoming.telemetry.mozilla.org:443"},
+				audit.Event{Kind: "egress", Action: "would_block", Target: "z.test:443"},
+				audit.Event{Kind: "egress", Action: "would_block", Target: "api.github.com:443"},
+				audit.Event{Kind: "tool_call", Action: "block", Entity: "host:Z.TEST."},
+				audit.Event{Kind: "egress", Action: "allow_once", Target: "api.github.com:443"},
+			)
+			args := []string{"learn", tc.flag, "--file", path, "--audit-log", log}
+			if tc.mode == "enforce" {
+				args = append(args, "--enforce")
+			}
+			var out bytes.Buffer
+			if err := runPolicyWithInput(args, strings.NewReader("2, 1\n"+tc.confirmation+"\n"), &out); err != nil {
+				t.Fatal(err)
+			}
+			text := strings.Join(strings.Fields(out.String()), " ")
+			if !strings.Contains(text, "1. z.test 2x [unknown] 2. api.github.com 1x [dev infra] 3. incoming.telemetry.mozilla.org 1x [browser/background noise]") {
+				t.Fatalf("unexpected choices: %s", text)
+			}
+			_, preview, ok := strings.Cut(text, "Preview:")
+			if !ok || !strings.Contains(preview, path+": + z.test + api.github.com") || strings.Contains(preview, "mozilla.org") || !strings.Contains(preview, "Save these changes? [y/N] Applied 2 host(s)") {
+				t.Fatalf("unexpected preview or confirmation: %s", text)
+			}
+			if strings.Contains(preview, "Set mode to enforce") != (tc.mode == "enforce") {
+				t.Fatalf("wrong mode preview: %s", preview)
+			}
+			cfg, _, err := policy.LoadConfig(path, true)
+			if err != nil || cfg.Mode != tc.mode || !slices.Equal(cfg.AllowHosts, []string{"existing.test", "z.test", "api.github.com"}) || !slices.Equal(cfg.DenyTools, []string{"bash"}) {
+				t.Fatalf("saved policy: %+v, err=%v", cfg, err)
+			}
+		})
+	}
+}
+
+func TestPolicyLearnInteractiveNoWrites(t *testing.T) {
+	const initial = `{"mode":"learn"}`
+	path, log := learnTestFiles(t, initial, audit.Event{Kind: "egress", Action: "would_block", Target: "registry.npmjs.org"})
+	for _, tc := range []struct {
+		name, input string
+		wantErr     bool
+	}{
+		{"no selection", "\nyes\n", false},
+		{"blank confirmation", "1\n\n", false},
+		{"declined", "1\nno\n", false},
+		{"EOF selection", "", true},
+		{"EOF confirmation", "1\n", true},
+		{"unterminated confirmation", "1\nyes", true},
+		{"out of range", "1,2\ny\n", true},
+		{"zero", "0\ny\n", true},
+		{"invalid number", "1,x\ny\n", true},
+		{"empty item", "1,\ny\n", true},
+		{"duplicate", "1,1\ny\n", true},
+		{"invalid confirmation", "1\nmaybe\n", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			err := runPolicyWithInput([]string{"learn", "-i", "--file", path, "--audit-log", log, "--enforce"}, strings.NewReader(tc.input), &out)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v, output=%s", err, out.String())
+			}
+			if got, err := os.ReadFile(path); err != nil || string(got) != initial {
+				t.Fatalf("unexpected policy change: %q, err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestPolicyLearnInteractiveRejectsApply(t *testing.T) {
+	path, log := learnTestFiles(t, "", audit.Event{Kind: "egress", Action: "block", Target: "test.example"})
+	for _, flag := range []string{"-i", "--interactive"} {
+		var out bytes.Buffer
+		err := runPolicyWithInput([]string{"learn", "--apply", flag, "--file", path, "--audit-log", log}, strings.NewReader("1\nyes\n"), &out)
+		if err == nil || !strings.Contains(err.Error(), "--apply") {
+			t.Fatalf("expected conflicting flags error, got %v", err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatalf("unexpected policy file, stat err=%v", err)
+		}
+	}
+}
+
+func TestPolicyLearnExcludesDeniedAndUnsafeHosts(t *testing.T) {
+	for _, flag := range []string{"-i", "--apply"} {
+		t.Run(flag, func(t *testing.T) {
+			path, log := learnTestFiles(t, `{"mode":"learn","allow_hosts":["*.allowed.test"],"deny_hosts":["Denied.test","*.private.test"]}`,
+				audit.Event{Kind: "egress", Action: "block", Target: "denied.test:443"},
+				audit.Event{Kind: "tool_call", Action: "would_block", Entity: "host:sub.private.test"},
+				audit.Event{Kind: "egress", Action: "block", Target: "sub.allowed.test"},
+				audit.Event{Kind: "egress", Action: "block", Target: "api.openai.com"},
+				audit.Event{Kind: "egress", Action: "would_block", Target: "session.test:443"},
+				audit.Event{Kind: "tool_call", Action: "deny_session", Entity: "host:SESSION.TEST"},
+				audit.Event{Kind: "egress", Action: "would_block", Target: "prior.test", RuleID: "EGRESS_POLICY_DENIED_HOST"},
+				audit.Event{Kind: "egress", Action: "block", Target: "prior.test"},
+				audit.Event{Kind: "tool_call", Action: "block", Entity: "host:refused.test", RuleID: "TAINT_DENIED_ENTITY"},
+				audit.Event{Kind: "egress", Action: "block", Target: "*.example.org:443"},
+				audit.Event{Kind: "egress", Action: "block", Target: "bad.test\x1b[2J"},
+				audit.Event{Kind: "tool_call", Action: "block", Entity: "host:example.org/path"},
+				audit.Event{Kind: "tool_call", Action: "block", Entity: "host:bad.test\n"},
+				audit.Event{Kind: "tool_call", Action: "block", Target: "bash\x1b[2J"},
+			)
+			args := []string{"learn", flag, "--file", path, "--audit-log", log}
+			if flag == "-i" {
+				args = append(args, "--enforce")
+			}
+			var out bytes.Buffer
+			if err := runPolicyWithInput(args, strings.NewReader(""), &out); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), "No new host allowlist suggestions") || strings.Contains(out.String(), "\x1b") {
+				t.Fatalf("unexpected suggestions:\n%s", out.String())
+			}
+			cfg, _, err := policy.LoadConfig(path, true)
+			if err != nil || !slices.Equal(cfg.AllowHosts, []string{"*.allowed.test"}) || cfg.Mode != "learn" {
+				t.Fatalf("unexpected policy: %+v, err=%v", cfg, err)
+			}
+		})
+	}
+}

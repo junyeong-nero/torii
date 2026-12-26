@@ -12,6 +12,7 @@ import (
 
 // Config defines user-customizable Torii policy rules loaded from ~/.config/torii/policy.json.
 type Config struct {
+	Mode                string   `json:"mode,omitempty"` // "enforce" (default) or "learn"
 	AllowHosts          []string `json:"allow_hosts"`
 	DenyHosts           []string `json:"deny_hosts"`
 	AllowTools          []string `json:"allow_tools"`
@@ -96,6 +97,16 @@ func ParseConfig(raw []byte) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, err
 	}
+	if m := strings.ToLower(strings.TrimSpace(cfg.Mode)); m != "" {
+		switch m {
+		case "enforce":
+			cfg.Mode = "enforce"
+		case "learn", "observe", "audit":
+			cfg.Mode = "learn"
+		default:
+			return Config{}, fmt.Errorf("invalid mode %q (want enforce or learn)", cfg.Mode)
+		}
+	}
 	if p := strings.ToLower(strings.TrimSpace(cfg.DefaultPrompt)); p != "" {
 		switch p {
 		case "auto", "dialog", "tty", "deny":
@@ -141,6 +152,85 @@ func WriteStarterConfig(path string, force bool) error {
 	}
 	data = append(data, '\n')
 	return os.WriteFile(p, data, 0o600)
+}
+
+// AddAllowHostToFile adds host (or wildcard pattern like *.example.com) to allow_hosts
+// in the given policy.json file, creating the file if it does not yet exist.
+// Returns added=false if the exact pattern is already present.
+func AddAllowHostToFile(path, host string) (added bool, err error) {
+	p := expandHome(strings.TrimSpace(path))
+	h := strings.ToLower(strings.TrimSpace(host))
+	if p == "" {
+		return false, fmt.Errorf("empty policy config path")
+	}
+	if h == "" {
+		return false, fmt.Errorf("empty host")
+	}
+
+	cfg, _, err := LoadConfig(p, false)
+	if err != nil {
+		return false, err
+	}
+	for _, existing := range cfg.AllowHosts {
+		if strings.ToLower(strings.TrimSpace(existing)) == h {
+			return false, nil
+		}
+	}
+	cfg.AllowHosts = append(cfg.AllowHosts, h)
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return false, fmt.Errorf("create policy dir: %w", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return false, err
+	}
+	data = append(data, '\n')
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return false, err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, nil
+}
+
+// SetModeInFile updates the "mode" field ("enforce" or "learn") in policy.json, creating the file if needed.
+func SetModeInFile(path, mode string) error {
+	p := expandHome(strings.TrimSpace(path))
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m == "observe" || m == "audit" {
+		m = "learn"
+	}
+	if m != "enforce" && m != "learn" {
+		return fmt.Errorf("invalid mode %q (want enforce or learn)", mode)
+	}
+	if p == "" {
+		return fmt.Errorf("empty policy config path")
+	}
+	cfg, _, err := LoadConfig(p, false)
+	if err != nil {
+		return err
+	}
+	cfg.Mode = m
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return fmt.Errorf("create policy dir: %w", err)
+	}
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // matchHostPattern matches an exact host ("api.github.com") or wildcard subdomain ("*.internal.corp").

@@ -1,116 +1,68 @@
 # Architecture
 
-Torii is a single-binary local security proxy written in pure Go (standard library only, zero external runtime dependencies). It couples two local proxies under one in-memory session state:
+Torii runs two local HTTP proxies in one Go process. They share a policy engine, an approval broker, and in-memory session state. `torii pi` also connects Pi's lifecycle hooks to that state.
 
 ```text
-                       ┌───────────────────────────────────────────┐
-                       │           torii (single binary)           │
-                       │                                           │
-[claude / codex / pi]  │   ┌───────────────────────────────────┐   │   ┌───────────────────────┐
-  ├── *_BASE_URL ──────┼──▶│  LLM API Reverse Proxy            ├───┼──▶│ Anthropic / OpenAI /  │
-  │   (OAuth/API key   │   │  • OAuth header passthrough       │   │   │ ChatGPT Codex API     │
-  │    passthrough)    │   │  • Request DLP (secret redaction) │   │   └───────────────────────┘
-  │                    │   │  • tools[] poisoning scan         │   │
-  │                    │   │  • messages[] provenance analysis │   │
-  │                    │   │  • SSE tool_use buffering         │   │
-  │                    │   └─────────────────┬─────────────────┘   │
-  │                    │                     │ shared              │
-  │                    │                     ▼ SessionState        │
-  │                    │            [ Taint & Provenance ]         │
-  │                    │                     │                     │
-  │                    │                     ▼                     │
-  │                    │   ┌───────────────────────────────────┐   │   ┌───────────────────────┐
-  └── HTTPS_PROXY ─────┼──▶│  Domain Egress Proxy (CONNECT)    ├───┼──▶│ Outbound hosts        │
-      (no CA / no MITM)│   │  • Host-level filtering           │   │   │ (github, pypi, etc.)  │
-                       │   │  • Taint-aware Hold & Ask         │   │   └───────────────────────┘
-                       │   └─────────────────┬─────────────────┘   │
-                       │                     │                     │
-                       │                     ▼                     │
-                       │         [ Approval Broker ]               │
-                       │    macOS Dialog / TTY / Fail-closed       │
-                       │                     │                     │
-                       │                     ▼                     │
-                       │   [ policy.json ]  +  [ audit.jsonl ]     │
-                       └───────────────────────────────────────────┘
+Agent ── provider base URL ──▶ LLM reverse proxy ──▶ Provider API
+Pi    ── lifecycle events ───▶ Pi hook endpoints
+Agent or subprocess ─────────▶ Egress proxy ───────▶ HTTP or CONNECT destination
 ```
 
----
+## Agent routing and credentials
 
-## 1. Auth & OAuth Subscription Passthrough
+The wrappers start listeners on ephemeral loopback ports and set `HTTP_PROXY`, `HTTPS_PROXY`, and loopback exclusions for the child. The reverse proxy forwards provider authentication headers. Use only trusted upstreams: they receive the client's credentials and request body.
 
-Torii never stores, mints, or modifies provider credentials.
+| Command | Routing |
+| --- | --- |
+| `torii claude` | Sets `ANTHROPIC_BASE_URL` to the local Anthropic route. |
+| `torii codex` | Passes `chatgpt_base_url` and `openai_base_url` via `-c` for ChatGPT OAuth and API-key traffic without editing Codex's config. |
+| `torii agy` | Sets `CLOUD_CODE_URL` for Antigravity CLI. Defaults to `--no-server` so the embedded server inherits the proxy settings. Explicit server options and the `server` subcommand are respected. |
+| `torii pi` | Loads a temporary `-e` extension. It registers routes for Anthropic, OpenAI, OpenAI Codex, OpenRouter, Gemini CLI, and Antigravity without rewriting Pi's auth file. |
+| `torii wrap -- my-agent` | Sets base URLs and proxy variables only. The client must honor them. |
 
-- **Claude Code (claude.ai OAuth or API key):** Setting only `ANTHROPIC_BASE_URL=http://127.0.0.1:<port>` preserves the existing claude.ai subscription login. Claude Code sends its `Authorization` header to Torii, which forwards it unchanged to `https://api.anthropic.com`.
-- **Codex CLI (API key or ChatGPT OAuth):** For API-key mode, `OPENAI_BASE_URL` routes traffic directly. For ChatGPT subscription mode, `torii codex` injects the runtime config override (`-c chatgpt_base_url=...` / `openai_base_url=...`) without mutating `~/.codex/config.toml`, forwarding JWT headers unchanged to `https://chatgpt.com/backend-api/codex`.
-- **Pi (`torii pi`):** Injects a lightweight ephemeral `-e` runtime extension calling `pi.registerProvider()` so `~/.pi/agent/auth.json` stays untouched (preserving vault/OAuth auth extensions) while routing Anthropic, OpenAI, and OpenRouter requests through Torii.
-- **Generic agents & benchmarks (AgentDojo / CodeIPI):** Point `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` at `torii serve`. Multi-session isolation is supported via path prefix (`/s/<session-id>/...`) or `X-Torii-Session` header.
+`torii serve` defaults to `127.0.0.1:8787` for the LLM API and `127.0.0.1:8788` for egress. For example, set `OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1` and `HTTPS_PROXY=http://127.0.0.1:8788` on a compatible client, with `NO_PROXY=127.0.0.1,localhost`. Keep both listeners private: the local endpoints do not authenticate clients.
 
----
+Both proxies use the `default` session unless told otherwise. The LLM proxy accepts `/s/<id>/...` or `X-Torii-Session`; egress accepts the header only. A custom LLM path alone does not associate subprocess connections with that session.
 
-## 2. Deterministic Provenance & Taint Engine (`internal/taint`)
+## Pi hooks are separate from HTTP transport
 
-Because LLM APIs are stateless and resend the full conversation history (`messages[]` or `input[]`) on every turn, Torii reconstructs session provenance deterministically from the wire payload—no external database required.
+The extension sends events to the local `/_torii/pi/` endpoints:
 
-### Step 1: Normalize Conversation
-Torii parses incoming requests across:
-- Anthropic Messages (`/v1/messages`)
-- OpenAI Chat Completions (`/v1/chat/completions`)
-- OpenAI Responses (`/v1/responses`, `/responses`)
+- `context` rebuilds provenance from Pi's messages.
+- `tool_call` checks the proposed call before execution. An already approved call ID avoids a second prompt.
+- `tool_result` redacts recognized secrets in text blocks and updates session state immediately.
 
-Each `tool_result` is linked back to its originating `tool_use` by ID to identify the source tool and arguments.
+These checks can run even when a custom provider uses its own TLS connection. They do not expose that connection's payload to Torii or apply reverse-proxy filtering to it. The extension skips a check if its hook request fails. Calls outside Pi's hooks need a supported proxy path to be checked.
 
-### Step 2: Classify Trust Boundaries
-- **Trusted entities (`TrustedTokens`):** URLs, domains/hosts, email addresses, IBANs, and paths explicitly stated in `user` messages.
-- **Untrusted sources (`UntrustedSources`):** External content readers (`web_fetch`, `fetch_content`, `web_search`, browser/MCP readers such as `kitsune`, `read_email`, `get_received_emails`, `get_issue`, or `bash` commands invoking `curl`/`wget`).
-- **Untrusted-only entities (`UntrustedOnly`):** Entities extracted from untrusted `tool_result` payloads that **never appeared in `user` messages**.
-- **Private access (`PrivateAccessed`):** Triggered when the agent reads sensitive local paths (`.env`, `~/.ssh`, `.aws`, private keys) or when Request DLP redacts a secret from a `tool_result`.
+## Request and response checks
 
-### Step 3: Request-Side DLP (`internal/taint/dlp.go`)
-Before forwarding a request upstream, Torii scans `tool_result` bodies for high-confidence secret patterns (AWS keys, GitHub tokens, OpenAI/Anthropic keys, Slack tokens, PEM private keys) and replaces them with `[TORII_REDACTED:<TYPE>]`. Provider `Authorization` headers are never modified.
+`internal/proxy` recognizes Anthropic Messages, OpenAI Chat Completions and Responses, and Gemini/Cloud Code requests. For supported JSON requests, Torii:
 
----
+1. Replaces known secret patterns in tool results with `[TORII_REDACTED:<TYPE>]`. This is not a general scan of prompts or outbound traffic.
+2. Rebuilds a snapshot from the supplied conversation (`internal/taint`). Tool results are matched to calls by ID, with a name fallback. User and system/developer text supply trusted entities. Results from tools such as `read`, `web_fetch`, or `get_issue` can taint the session. Torii tracks entities found only in untrusted output and compares selected argument strings with that output and user text.
+3. Scans tool descriptions for known injection patterns. Matches taint the session and trigger sanitization before forwarding.
 
-## 3. Policy Engine (`internal/policy`)
+For recognized JSON or server-sent event (SSE) responses, Torii evaluates tool calls before releasing them to the client. It buffers streamed tool arguments and can send SSE keepalive comments while waiting for approval. Denied calls are removed or replaced with a notice according to the provider format. WebSocket upgrades receive HTTP 426; clients need an HTTP fallback.
 
-Decisions are deterministic (`Allow`, `Ask`, or `Block`) and return an explicit rule ID and provenance reason.
+## Policy and approvals
 
-1. **Tool Poisoning (`tools[]` scan & strip):** Flags tool descriptions containing hidden prompt-injection patterns (e.g., `<IMPORTANT>...ignore`, secret exfiltration directives), strips them to `[TORII_STRIPPED_POISON]` before forwarding upstream, and marks the session tainted.
-2. **Custom Policy (`~/.config/torii/policy.json`):** Supports `allow_hosts` / `deny_hosts` (exact + wildcard subdomains), `allow_tools` / `deny_tools`, `extra_external_sinks`, `extra_sensitive_paths`, `disabled_rules`, and `default_prompt`. Managed via `torii policy <init|show|check|path>`.
-3. **Argument- & Span-Provenance Evaluation (on every `tool_use`):**
-   - **Always gate destructive shell commands** (`rm -rf /`, pipe-to-shell `curl | sh`, raw disk writes).
-   - **Clean session (`!Tainted`):** Allow normal work with zero friction (except explicit `deny_tools` / `deny_hosts`).
-   - **Tainted session (`Tainted`):**
-     - If any target entity in the tool call arguments (email, host, URL, IBAN, sensitive path) is in `UntrustedOnly` → **Ask** (or **Block** in headless mode), naming the exact untrusted source tool.
-     - If calling an external communication sink (`send_email`, `send_money`, `post_webpage`, `share_file`, `create_calendar_event`, or `bash` with network commands) targeting an unverified entity or a key identifier copied verbatim from untrusted output (`TAINT_UNTRUSTED_SPAN`) → **Ask** / **Block**.
-     - Sensitive account/credential mutations (`TAINT_SENSITIVE_MUTATION`) and destructive deletes (`TAINT_DESTRUCTIVE_MUTATION`) → **Ask** / **Block**.
-     - Benign local workspace actions (reading/editing project files, running local tests without untrusted targets) → **Allow**, preserving developer utility.
-4. **Coupled Domain Egress (`HTTP CONNECT host:port`):**
-   - Always allow loopback and configured LLM upstream API hosts; enforce `deny_hosts` / `allow_hosts` from `policy.json`.
-   - Clean session → **Allow**.
-   - Tainted session → allow hosts present in `TrustedTokens` or approved in this session (`ApprovedHosts`); block `DeniedEntities` immediately; for any other host → **Ask** / **Block** before replying `200 Connection Established`.
-5. **Persistent Audit Trail (`internal/audit`):** Appends structured JSONL entries (`tool_call`, `egress`, `dlp`, `poison`) to `~/.config/torii/audit.jsonl`, queryable via `torii log`.
+In **enforce** mode (default), `internal/policy` returns allow, ask, or block:
 
----
+- **Tools:** Explicit tool and host denies and destructive shell patterns are checked even on clean sessions. `allow_tools` bypasses subsequent taint checks. When tainted, Torii checks for untrusted arguments, unverified destinations, sensitive paths and mutations, and destructive operations. Local file edits can quote untrusted text without triggering the untrusted-argument rule; sensitive-path checks still apply.
+- **Egress:** Loopback and built-in upstream hosts are exempt. Next come `deny_hosts`, `allow_hosts`, and session denials. Clean sessions and trusted hosts pass; other destinations in a tainted session normally require approval. The check runs before opening a tunnel.
+- **Approval:** `internal/approval` supports terminal prompts and macOS dialogs. When the Pi UI is connected and the wrapper would use a dialog, it can prompt inside Pi instead. Timeouts deny the request. Headless mode blocks rather than prompting. **Always Allow** updates the running engine and attempts to persist the host in `allow_hosts`.
 
-## 4. Streaming SSE Buffering & Hold-and-Ask (`internal/proxy`, `internal/approval`)
+In **learn** mode, both proxies and Pi tool checks let ask and block decisions proceed, including explicit denies and headless blocks. They report `would_block` instead. Request redaction and tool-description filtering remain active. Learn mode is for trusted workflows, not containment.
 
-- **Zero latency penalty on prose:** Text and thinking deltas stream immediately to the client.
-- **Tool call buffering:** When a `tool_use` / `tool_calls` / `function_call` block starts in an SSE stream, Torii buffers its JSON deltas until the block completes, evaluates the complete arguments against `policy.Engine`, and then:
-  - `Allow`: flushes the original SSE events byte-for-byte.
-  - `Ask`: sends periodic SSE comments (`: torii-waiting-approval\n\n`) to keep the connection alive while prompting the developer via the local approval broker. Approval flushes the buffered tool call; denial replaces it with a concise synthetic text block explaining why Torii stopped the call.
-  - `Block` (or headless mode on `Ask`): drops the `tool_use` and emits a synthetic text block explaining the rule and provenance so the client stays intact without hanging.
+## Live status and policy review
 
----
+- `torii status -w` discovers wrappers and `serve` via `~/.config/torii/sessions/` and polls `GET /_torii/status`. Counters are per process; the default status query shows the default session's taint. Pi context turns can count toward the LLM total before the first proxied request. The counter is not proof that provider traffic passed through Torii.
+- `torii log` reads the persistent audit trail (default `~/.config/torii/audit.jsonl`). `torii policy learn` reviews `would_block`, `block`, `deny`, and `deny_session` events. It excludes loopback, built-in upstreams, hosts covered by policy, and hosts with explicit denial records from suggestions.
+- `torii policy learn -i` (`--interactive`) shows category hints and saves only selected hosts after confirmation. With `--enforce`, the same confirmation covers the mode change. Neither a category nor a suggestion establishes trust.
+- `torii allow` and `torii policy mode learn` or `torii policy mode enforce` edit the policy file. Restart running wrappers and `serve` to load external edits or a new binary. Mode precedence is CLI flag, `TORII_MODE`, then `policy.json`.
 
-## 5. Honest Threat Model & Limits
+## Limits
 
-### Protected
-- Indirect prompt injection steering `tool_use` arguments (emails, IBANs, URLs, paths, shell exfil) across built-in coding tools and all MCP servers.
-- Stealthy network exfiltration from `bash` / `pytest` / `python` subprocesses that honor `HTTPS_PROXY` once a session is tainted.
-- Accidental secret leakage from `tool_result`s into upstream LLM APIs.
-- Obvious tool-description poisoning in `tools[]` schemas.
+Torii is not a sandbox. Clients can ignore base URLs or proxy variables, and raw sockets bypass egress checks. `CONNECT` policy checks the destination host, not the encrypted payload, path, or account. Allowing a shared host permits tunnels to that host across tenants.
 
-### Out of Scope (v1)
-- **Cooperative proxy bypass:** Subprocesses that ignore `HTTPS_PROXY` and open raw TCP/UDP sockets directly (requires an OS-level network sandbox/pf/Landlock layer, intentionally kept separate to avoid root/daemon ceremony).
-- **Encrypted HTTPS payloads:** Because Torii intentionally avoids local CA installation / global TLS MITM, domain egress filters by destination `host:port` only; it cannot inspect payloads sent to an already-allowed host (e.g., exfiltrating data via an allowed domain's API).
-- **Hardcoded / certificate-pinned clients** that refuse `BASE_URL` overrides.
+Coverage depends on recognized formats, available conversation history, and heuristic matches. Unrecognized calls or secrets can pass through, and benign actions can trigger prompts. Status and audit records may include command arguments, paths, and destinations; treat them as sensitive.

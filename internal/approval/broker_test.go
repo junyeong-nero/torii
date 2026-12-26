@@ -117,13 +117,14 @@ func TestDialogBrokerArgvAndButtonParsing(t *testing.T) {
 		out      string
 		err      error
 		want     Decision
-		wantSess string
+		wantMode string
 	}{
-		{"allow once", "host:httpbin.org", "button returned:Allow Once, gave up:false\n", nil, DecisionAllowOnce, "1"},
-		{"trust session", "host:httpbin.org", "button returned:Trust Session, gave up:false\n", nil, DecisionAllowSession, "1"},
-		{"trust session ignored without entity", "", "button returned:Trust Session, gave up:false\n", nil, DecisionDeny, "0"},
-		{"user canceled", "host:httpbin.org", "User canceled. (-128)\n", errors.New("exit 1"), DecisionDeny, "1"},
-		{"gave up timeout", "host:httpbin.org", "button returned:, gave up:true\n", nil, DecisionDeny, "1"},
+		{"allow once", "host:httpbin.org", "button returned:Allow Once, gave up:false\n", nil, DecisionAllowOnce, "host"},
+		{"always allow host", "host:httpbin.org", "button returned:Always Allow, gave up:false\n", nil, DecisionAllowAlways, "host"},
+		{"trust session email", "email:alice@example.com", "button returned:Trust Session, gave up:false\n", nil, DecisionAllowSession, "session"},
+		{"trust session ignored without entity", "", "button returned:Trust Session, gave up:false\n", nil, DecisionDeny, "once"},
+		{"user canceled", "host:httpbin.org", "User canceled. (-128)\n", errors.New("exit 1"), DecisionDeny, "host"},
+		{"gave up timeout", "host:httpbin.org", "button returned:, gave up:true\n", nil, DecisionDeny, "host"},
 	}
 
 	for _, tc := range cases {
@@ -150,9 +151,98 @@ func TestDialogBrokerArgvAndButtonParsing(t *testing.T) {
 			if got != tc.want {
 				t.Fatalf("got %v, want %v", got, tc.want)
 			}
-			if len(capturedArgs) != 7 || capturedArgs[2] != "--" || capturedArgs[6] != tc.wantSess {
+			if len(capturedArgs) != 7 || capturedArgs[2] != "--" || capturedArgs[6] != tc.wantMode {
 				t.Fatalf("unexpected osascript args: %#v", capturedArgs)
 			}
 		})
+	}
+}
+
+func TestDialogBrokerScreenLockFailsFast(t *testing.T) {
+	if !parseIORegScreenLocked(`"IOConsoleUsers" = ({"CGSSessionScreenIsLocked"=Yes,"kCGSSessionOnConsoleKey"=Yes})`) {
+		t.Fatalf("expected locked screen to be detected")
+	}
+	if parseIORegScreenLocked(`"IOConsoleUsers" = ({"kCGSSessionOnConsoleKey"=Yes})`) {
+		t.Fatalf("expected unlocked console to be false")
+	}
+
+	called := false
+	b := &DialogBroker{
+		Timeout:      10 * time.Second,
+		screenLocked: func(context.Context) bool { return true },
+		runCmd: func(context.Context, []string) (string, error) {
+			called = true
+			return "button returned:Allow Once", nil
+		},
+	}
+	got, err := b.Approve(context.Background(), Request{Kind: "egress", Target: "github.com:443", Entity: "host:github.com"})
+	if err != nil || got != DecisionDeny || called {
+		t.Fatalf("expected fast deny when locked: got=%v err=%v called=%v", got, err, called)
+	}
+}
+
+func TestQueueBrokerApprovalNotifyAndFallback(t *testing.T) {
+	// 1. Without subscribers, delegates immediately to fallback.
+	fallbackCalled := false
+	q := NewQueueBroker(FuncBroker(func(context.Context, Request) (Decision, error) {
+		fallbackCalled = true
+		return DecisionAllowOnce, nil
+	}))
+	d, err := q.Approve(context.Background(), Request{Kind: "egress", Target: "github.com:443"})
+	if err != nil || d != DecisionAllowOnce || !fallbackCalled {
+		t.Fatalf("expected fallback delegation: d=%v err=%v called=%v", d, err, fallbackCalled)
+	}
+
+	// 2. With a connected poller, delivers approval event and resolves decision.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	polled := make(chan UIEvent, 2)
+	go func() {
+		ev, ok := q.PollEvent(ctx)
+		if ok {
+			polled <- ev
+			q.ResolveApproval(ev.ID, DecisionAllowAlways)
+		}
+	}()
+
+	// Wait until poller registers.
+	deadline := time.Now().Add(time.Second)
+	for !q.HasSubscribers() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !q.HasSubscribers() {
+		t.Fatalf("expected active subscriber")
+	}
+
+	got, err := q.Approve(ctx, Request{
+		Kind:   "egress",
+		Target: "github.com:443",
+		RuleID: "EGRESS_TAINTED_HOST",
+		Entity: "host:github.com",
+	})
+	if err != nil || got != DecisionAllowAlways {
+		t.Fatalf("expected DecisionAllowAlways via QueueBroker, got %v (err=%v)", got, err)
+	}
+	ev := <-polled
+	if ev.Type != "approval" || ev.Host != "github.com" {
+		t.Fatalf("unexpected approval UIEvent: %+v", ev)
+	}
+
+	// 3. Notify delivers toast event to poller.
+	go func() {
+		ev, ok := q.PollEvent(ctx)
+		if ok {
+			polled <- ev
+		}
+	}()
+	deadline = time.Now().Add(time.Second)
+	for !q.HasSubscribers() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	q.Notify("warning", "Blocked example.com:443")
+	nev := <-polled
+	if nev.Type != "notify" || nev.Message != "Blocked example.com:443" {
+		t.Fatalf("unexpected notify UIEvent: %+v", nev)
 	}
 }

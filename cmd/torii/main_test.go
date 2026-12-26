@@ -2,6 +2,9 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +12,9 @@ import (
 	"time"
 
 	"github.com/junyeong-nero/torii/internal/audit"
+	"github.com/junyeong-nero/torii/internal/policy"
+	"github.com/junyeong-nero/torii/internal/status"
+	"github.com/junyeong-nero/torii/internal/taint"
 )
 
 func TestWritePiProxyExtension(t *testing.T) {
@@ -28,6 +34,15 @@ func TestWritePiProxyExtension(t *testing.T) {
 		`registerProvider("anthropic"`,
 		`registerProvider("openai"`,
 		`registerProvider("openrouter"`,
+		`registerProvider("google-antigravity"`,
+		`/_torii/pi/context`,
+		`/_torii/pi/tool_call`,
+		`/_torii/pi/tool_result`,
+		`/_torii/pi/events`,
+		`/_torii/pi/approval`,
+		`ctx.ui.select`,
+		`ctx.ui.notify`,
+		`blockedKind: "permission"`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("expected %q in generated extension:\n%s", want, script)
@@ -138,5 +153,121 @@ func TestPrepareAgyArgs(t *testing.T) {
 		if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestRunAllowAddsAndNormalizesHost(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "policy.json")
+	var out bytes.Buffer
+	if err := runAllow([]string{"--file", p, "https://GitHub.com/org/repo", "github.com"}, &out); err != nil {
+		t.Fatalf("runAllow error: %v", err)
+	}
+	if !strings.Contains(out.String(), "allowed github.com") || !strings.Contains(out.String(), "already allowed: github.com") {
+		t.Fatalf("unexpected runAllow output: %q", out.String())
+	}
+	cfg, loaded, err := policy.LoadConfig(p, true)
+	if err != nil || !loaded || len(cfg.AllowHosts) != 1 || cfg.AllowHosts[0] != "github.com" {
+		t.Fatalf("unexpected persisted policy: cfg=%+v loaded=%v err=%v", cfg, loaded, err)
+	}
+}
+
+func TestRunStatusTextAndJSON(t *testing.T) {
+	sessDir := t.TempDir()
+	tr := status.NewTracker(status.Registration{
+		PID:        os.Getpid(),
+		Agent:      "pi",
+		CWD:        "/tmp/demo-repo",
+		PromptMode: "pi-tui+dialog",
+		StartedAt:  time.Now().Add(-3 * time.Minute),
+	})
+	tr.RecordPiContextTurn()
+	tr.RecordTool("read", "allow", "CLEAN_SESSION", "Path=README.md")
+	tr.RecordDLP("read", "GITHUB_TOKEN")
+	tr.RecordEgress("example.com:443", "block", "EGRESS_TAINTED_HOST")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(tr.Snapshot(&taint.Snapshot{
+			Tainted:          true,
+			UntrustedSources: []string{"read"},
+		}))
+	}))
+	defer srv.Close()
+
+	cleanup, err := status.Register(sessDir, status.Registration{
+		PID:     os.Getpid(),
+		Agent:   "pi",
+		CWD:     "/tmp/demo-repo",
+		LLMAddr: strings.TrimPrefix(srv.URL, "http://"),
+	})
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	defer cleanup()
+
+	var textOut bytes.Buffer
+	if err := runStatus([]string{"--sessions-dir", sessDir}, &textOut); err != nil {
+		t.Fatalf("runStatus text: %v", err)
+	}
+	rendered := textOut.String()
+	for _, want := range []string{
+		"torii ⛩️  status",
+		"(1 active)",
+		"pi",
+		"TAINTED (read)",
+		"LLM: 1 reqs",
+		"1 redacted",
+		"example.com",
+		"[DLP]",
+		"[BLOCK]",
+	} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("expected %q in torii status output:\n%s", want, rendered)
+		}
+	}
+
+	var jsonOut bytes.Buffer
+	if err := runStatus([]string{"--sessions-dir", sessDir, "--json"}, &jsonOut); err != nil {
+		t.Fatalf("runStatus json: %v", err)
+	}
+	var snaps []status.Snapshot
+	if err := json.Unmarshal(jsonOut.Bytes(), &snaps); err != nil || len(snaps) != 1 || snaps[0].Agent != "pi" {
+		t.Fatalf("unexpected torii status --json output: %s (err=%v)", jsonOut.String(), err)
+	}
+}
+
+func TestRunPolicyLearnAndMode(t *testing.T) {
+	dir := t.TempDir()
+	policyFile := filepath.Join(dir, "policy.json")
+	auditFile := filepath.Join(dir, "audit.jsonl")
+
+	al, err := audit.Open(auditFile)
+	if err != nil {
+		t.Fatalf("audit.Open: %v", err)
+	}
+	al.Record(audit.Event{Kind: "egress", Action: "would_block", RuleID: "EGRESS_TAINTED_HOST", Target: "api.github.com:443"})
+	al.Record(audit.Event{Kind: "egress", Action: "would_block", RuleID: "EGRESS_TAINTED_HOST", Target: "api.github.com:443"})
+	al.Record(audit.Event{Kind: "egress", Action: "would_block", RuleID: "EGRESS_TAINTED_HOST", Target: "registry.npmjs.org:443"})
+	al.Record(audit.Event{Kind: "egress", Action: "would_block", RuleID: "EGRESS_TAINTED_HOST", Target: "oauth2.googleapis.com:443"}) // built-in upstream, should be skipped
+
+	var modeOut bytes.Buffer
+	if err := runPolicy([]string{"mode", "--file", policyFile, "learn"}, &modeOut); err != nil {
+		t.Fatalf("policy mode learn: %v", err)
+	}
+	if !strings.Contains(modeOut.String(), "mode=learn") {
+		t.Fatalf("unexpected mode output: %q", modeOut.String())
+	}
+
+	var learnOut bytes.Buffer
+	if err := runPolicy([]string{"learn", "--file", policyFile, "--audit-log", auditFile, "--apply", "--enforce"}, &learnOut); err != nil {
+		t.Fatalf("policy learn --apply: %v", err)
+	}
+	rendered := learnOut.String()
+	if !strings.Contains(rendered, "api.github.com") || !strings.Contains(rendered, "registry.npmjs.org") || strings.Contains(rendered, "oauth2.googleapis.com") {
+		t.Fatalf("unexpected learn output:\n%s", rendered)
+	}
+
+	cfg, loaded, err := policy.LoadConfig(policyFile, true)
+	if err != nil || !loaded || cfg.Mode != "enforce" || len(cfg.AllowHosts) != 2 {
+		t.Fatalf("unexpected updated policy.json: cfg=%+v loaded=%v err=%v", cfg, loaded, err)
 	}
 }

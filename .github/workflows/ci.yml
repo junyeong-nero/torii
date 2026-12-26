@@ -21,8 +21,9 @@ jobs:
         run: go vet ./...
       - name: Test (with race detector)
         run: go test -count=1 -race ./...
-      - name: Build binary & run offline demo
+      - name: Build binary & smoke test
         run: |
           go build -ldflags "-s -w -X main.version=ci" -o bin/torii ./cmd/torii
           ./bin/torii version
-          ./bin/torii demo
+          ./bin/torii status
+          ./bin/torii policy path

@@ -22,12 +22,13 @@ const (
 	DecisionDeny Decision = iota
 	DecisionAllowOnce
 	DecisionAllowSession
+	DecisionAllowAlways
 	DecisionDenySession
 )
 
 // Allowed reports whether the held action should proceed.
 func (d Decision) Allowed() bool {
-	return d == DecisionAllowOnce || d == DecisionAllowSession
+	return d == DecisionAllowOnce || d == DecisionAllowSession || d == DecisionAllowAlways
 }
 
 // String returns a human-readable label for logging.
@@ -37,11 +38,42 @@ func (d Decision) String() string {
 		return "allow_once"
 	case DecisionAllowSession:
 		return "allow_session"
+	case DecisionAllowAlways:
+		return "allow_always"
 	case DecisionDenySession:
 		return "deny_session"
 	default:
 		return "deny"
 	}
+}
+
+// ParseDecision parses a string decision value (e.g. from the Pi UI hook bridge).
+func ParseDecision(raw string) Decision {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "allow_once":
+		return DecisionAllowOnce
+	case "allow_session":
+		return DecisionAllowSession
+	case "allow_always":
+		return DecisionAllowAlways
+	case "deny_session":
+		return DecisionDenySession
+	default:
+		return DecisionDeny
+	}
+}
+
+// HostFromEntity returns the bare hostname when entity is of the form "host:<hostname>".
+func HostFromEntity(entity string) string {
+	e := strings.ToLower(strings.TrimSpace(entity))
+	if !strings.HasPrefix(e, "host:") {
+		return ""
+	}
+	h := strings.TrimSpace(strings.TrimPrefix(e, "host:"))
+	if h == "" {
+		return ""
+	}
+	return h
 }
 
 // Request describes a boundary crossing awaiting developer confirmation.
@@ -264,18 +296,26 @@ func (b *TTYBroker) Approve(ctx context.Context, req Request) (Decision, error) 
 			fmt.Fprintf(b.out, "\n%s\n", b.style("31", "  ✗ closed -> denied"))
 			return DecisionDeny, res.err
 		}
-		d := parseTTYChoice(res.line, req.Entity != "")
+		d := parseTTYChoice(res.line, req.Entity != "", HostFromEntity(req.Entity) != "")
 		b.renderOutcome(d, req)
 		return d, nil
 	}
 }
 
-func parseTTYChoice(raw string, allowSessionScope bool) Decision {
+func parseTTYChoice(raw string, allowSessionScope, allowAlwaysHost bool) Decision {
 	ans := strings.TrimSpace(strings.ToLower(raw))
 	switch ans {
 	case "a", "y", "yes", "allow":
 		return DecisionAllowOnce
 	case "s", "session", "trust":
+		if allowSessionScope {
+			return DecisionAllowSession
+		}
+		return DecisionAllowOnce
+	case "p", "always", "persist":
+		if allowAlwaysHost {
+			return DecisionAllowAlways
+		}
 		if allowSessionScope {
 			return DecisionAllowSession
 		}
@@ -329,6 +369,12 @@ func (b *TTYBroker) renderCard(req Request, timeout time.Duration) {
 			b.style("1;36", "[s]"),
 			req.Entity,
 		)
+		if host := HostFromEntity(req.Entity); host != "" {
+			fmt.Fprintf(b.out, "  %s Always allow %s (save to policy.json)\n",
+				b.style("1;34", "[p]"),
+				host,
+			)
+		}
 		fmt.Fprintf(b.out, "  %s Deny      %s Always deny %s (session)\n",
 			b.style("1;31", "[d/Enter]"),
 			b.style("31", "[x]"),
@@ -349,6 +395,8 @@ func (b *TTYBroker) renderOutcome(d Decision, req Request) {
 		fmt.Fprintf(b.out, "  %s\n", b.style("32", "✓ allowed once"))
 	case DecisionAllowSession:
 		fmt.Fprintf(b.out, "  %s\n", b.style("36", fmt.Sprintf("✓ trusted %s for this session", req.Entity)))
+	case DecisionAllowAlways:
+		fmt.Fprintf(b.out, "  %s\n", b.style("34", fmt.Sprintf("✓ always allowed %s (saved to policy.json)", HostFromEntity(req.Entity))))
 	case DecisionDenySession:
 		fmt.Fprintf(b.out, "  %s\n", b.style("31", fmt.Sprintf("✗ denied %s for this session", req.Entity)))
 	default:

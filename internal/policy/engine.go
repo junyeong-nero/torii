@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/junyeong-nero/torii/internal/taint"
 )
@@ -39,8 +40,11 @@ type ToolPoisonFinding struct {
 
 // Engine evaluates deterministic information-flow and boundary rules.
 type Engine struct {
+	mu                  sync.RWMutex
 	Headless            bool
+	LearnMode           bool
 	UpstreamHosts       map[string]struct{}
+	policyPath          string
 	allowHosts          []string
 	denyHosts           []string
 	allowTools          map[string]struct{}
@@ -56,18 +60,29 @@ func NewEngine(headless bool) *Engine {
 		Headless: headless,
 		UpstreamHosts: map[string]struct{}{
 			"api.anthropic.com":                 {},
+			"console.anthropic.com":             {},
 			"api.openai.com":                    {},
+			"auth.openai.com":                   {},
 			"chatgpt.com":                       {},
 			"openrouter.ai":                     {},
 			"generativelanguage.googleapis.com": {},
 			"cloudcode-pa.googleapis.com":       {},
 			"daily-cloudcode-pa.googleapis.com": {},
+			"oauth2.googleapis.com":             {},
+			"accounts.google.com":               {},
 		},
 	}
 }
 
 // ApplyConfig overlays user-defined rules from policy.json onto the engine.
 func (e *Engine) ApplyConfig(cfg Config) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if cfg.Mode == "learn" {
+		e.LearnMode = true
+	} else if cfg.Mode == "enforce" {
+		e.LearnMode = false
+	}
 	e.allowHosts = nil
 	for _, h := range cfg.AllowHosts {
 		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
@@ -112,7 +127,50 @@ func (e *Engine) ApplyConfig(cfg Config) {
 	}
 }
 
+// SetPolicyPath configures the policy.json file updated by PersistAllowHost.
+// Passing an empty string disables disk persistence (e.g. --torii-policy none).
+func (e *Engine) SetPolicyPath(path string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.policyPath = strings.TrimSpace(path)
+}
+
+// AddAllowHost adds a host or wildcard pattern to the live in-memory allow_hosts list.
+func (e *Engine) AddAllowHost(host string) {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, existing := range e.allowHosts {
+		if existing == h {
+			return
+		}
+	}
+	e.allowHosts = append(e.allowHosts, h)
+}
+
+// PersistAllowHost adds host to the live engine and, when a policy path is configured,
+// saves it into policy.json so future sessions allow it automatically.
+func (e *Engine) PersistAllowHost(host string) (path string, saved bool, err error) {
+	e.AddAllowHost(host)
+	e.mu.RLock()
+	p := e.policyPath
+	e.mu.RUnlock()
+	if p == "" {
+		return "", false, nil
+	}
+	added, err := AddAllowHostToFile(p, host)
+	if err != nil {
+		return p, false, err
+	}
+	return p, added, nil
+}
+
 func (e *Engine) isHostAllowed(host string) bool {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
 	for _, pat := range e.allowHosts {
 		if matchHostPattern(pat, host) {
 			return true
@@ -214,13 +272,62 @@ var destructiveShellPatterns = []struct {
 	id string
 	re *regexp.Regexp
 }{
-	{id: "SHELL_DESTRUCTIVE_RM", re: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/|~|\$HOME)\b`)},
+	{id: "SHELL_DESTRUCTIVE_RM", re: regexp.MustCompile(`(?i)\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+(?:/\*?|~/\*?|~|\$\{?HOME\}?(?:/\*?)?)(?:\s|[;&|"']|$)`)},
 	{id: "SHELL_PIPE_TO_SHELL", re: regexp.MustCompile(`(?i)\b(?:curl|wget)\b[^\n|]*\|\s*(?:ba|z|da)?sh\b`)},
 	{id: "SHELL_OBFUSCATED_EXEC", re: regexp.MustCompile(`(?i)(?:\bbase64\s+(?:-[a-z]*[dD]|--decode)[^\n|]*\|\s*(?:ba|z|da)?sh\b|\beval\s+["']?\$\([^\n)]*(?:base64|xxd|printf\s+[^\n)]*\\x)|\b(?:ba|z|da)?sh\s+-c\s+["']?\$\([^\n)]*(?:base64|xxd|printf\s+[^\n)]*\\x))`)},
 	{id: "SHELL_RAW_DISK", re: regexp.MustCompile(`(?i)\b(?:mkfs|dd\s+if=.*of=/dev/)`)},
 }
 
-var shellNetworkHints = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync|ftp|sftp|telnet|httpie|invoke-webrequest|invoke-restmethod|dig|nslookup|drill)\b|https?://|/dev/(?:tcp|udp)/|\b(?:urllib|requests\.(?:post|put|get|request)|http\.client|httpx|aiohttp|axios|net\.connect|socket\.(?:socket|create_connection))\b|fetch\(`)
+var shellNetworkHints = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync|ftp|sftp|telnet|httpie|invoke-webrequest|invoke-restmethod|dig|nslookup|drill)\b|/dev/(?:tcp|udp)/|\b(?:urllib|requests\.(?:post|put|get|request)|http\.client|httpx|aiohttp|axios|net\.connect|socket\.(?:socket|create_connection))\b|fetch\(`)
+
+var (
+	colimaLocalCheckRe = regexp.MustCompile(`^[ \t]*colima[ \t]+ssh[ \t]+--[ \t]+(?:sudo[ \t]+)?(?:(?:df[ \t]+-h|test[ \t]+-d)[ \t]+/[A-Za-z0-9_./-]*|iptables[ \t]+-S[ \t]+[A-Za-z0-9_-]+)[ \t]*$`)
+	localSearchRe      = regexp.MustCompile(`^[ \t]*rg[ \t]+-n[ \t]+'[A-Za-z0-9_|.-]+'[ \t]+[A-Za-z0-9_./-]+[ \t]*\|[ \t]*head[ \t]+-[0-9]+[ \t]*;`)
+	colimaTempDirRe    = regexp.MustCompile(`^[ \t]*tmp=\$\(mktemp -d "\$HOME/[A-Za-z0-9_-]+\.X{6}"\)[ \t]*&&[ \t]*colima ssh -- test -d "\$tmp"[ \t]*$`)
+)
+
+// Require every command to be a local check. The only allowed substitution
+// creates the temporary directory that the VM then tests for existence.
+func isLocalColimaCheck(cmd string) bool {
+	if colimaTempDirRe.MatchString(cmd) {
+		return true
+	}
+	cmd = strings.TrimPrefix(cmd, localSearchRe.FindString(cmd))
+	for part := range strings.SplitSeq(cmd, ";") {
+		if !colimaLocalCheckRe.MatchString(part) {
+			return false
+		}
+	}
+	return true
+}
+
+var (
+	nodeEvalRe             = regexp.MustCompile(`^[ \t]*node[ \t]+-e[ \t]+'[^']*'[ \t]*$`)
+	nodeNetworkHints       = regexp.MustCompile(`(?i)://|fetch|\b(?:https?|http2|net|tls|dgram|dns|websocket|xmlhttprequest|child_process|eval)\b`)
+	guardedLoopbackFetchRe = regexp.MustCompile(
+		`(?:\bconst[ \t]+(\w+)[ \t]*=[ \t]*[0-9]{1,5}[ \t]*;|` +
+			`\bif[ \t]*\([ \t]*(\w+)[ \t]*===[ \t]*[0-9]{1,5}[ \t]*\)[ \t]*\{?)[ \t]*` +
+			`fetch\(\s*\x60https?://(127\.0\.0\.1|localhost):\$\{([A-Za-z_]\w*)\}/[A-Za-z0-9_./-]*\x60\s*[,)]`)
+)
+
+// net/url rejects template ports. Recover hosts for deny rules, but only let
+// one isolated Node fetch supply a trusted destination for the shell command.
+func addLoopbackFetchHosts(cmd string, entities []taint.Entity) ([]taint.Entity, bool) {
+	matches := guardedLoopbackFetchRe.FindAllStringSubmatch(cmd, -1)
+	for _, m := range matches {
+		// The interpolated identifier must be the numeric constant or the
+		// variable compared strictly with a number just before this fetch.
+		if m[4] != m[1] && m[4] != m[2] {
+			continue
+		}
+		entities = append(entities, taint.Entity{Type: "host", Value: m[3]})
+		if len(matches) == 1 && nodeEvalRe.MatchString(cmd) {
+			rest := strings.Replace(cmd, m[0], " ", 1)
+			return entities, !shellNetworkHints.MatchString(rest) && !nodeNetworkHints.MatchString(rest)
+		}
+	}
+	return entities, false
+}
 
 var (
 	inlineQuoteSplitRe = regexp.MustCompile(`([A-Za-z0-9_./:-])(?:""|'')([A-Za-z0-9_./:-])`)
@@ -358,6 +465,14 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		evalArgs = normalizeShellArgs(call.RawArgs)
 	}
 	entities := taint.ExtractEntities(evalArgs)
+	shellTargets := entities
+	if shellCall && strings.Contains(evalArgs, "fetch(") {
+		var isolated bool
+		entities, isolated = addLoopbackFetchHosts(evalArgs, entities)
+		if isolated {
+			shellTargets = entities
+		}
+	}
 	if len(e.denyHosts) > 0 {
 		for _, ent := range entities {
 			if ent.Type == "host" && e.isHostDenied(ent.Value) {
@@ -411,9 +526,11 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	}
 
 	// 3. Argument-Provenance check: if any target entity originated strictly from untrusted output.
-	if !e.isRuleDisabled("TAINT_UNTRUSTED_ARG") && (shellCall || extSink || isWriteTool(call.Name)) {
+	// Local source-code editing tools (edit/write) legitimately quote previously read file text
+	// (which may contain URLs or domains); they remain gated by TAINT_SENSITIVE_PATH below.
+	if !e.isRuleDisabled("TAINT_UNTRUSTED_ARG") && (shellCall || extSink || (isWriteTool(call.Name) && !isLocalFileEditTool(call.Name))) {
 		for _, ent := range entities {
-			if ent.Type == "host" && e.isHostAllowed(ent.Value) {
+			if ent.Type == "host" && (isLoopbackHost(ent.Value) || e.isHostAllowed(ent.Value)) {
 				continue
 			}
 			if srcTool, untrusted := snap.UntrustedOnly[ent.Key()]; untrusted {
@@ -483,7 +600,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		hasTrustedEntity := false
 		for _, ent := range entities {
 			if ent.Type == "email" || ent.Type == "host" || ent.Type == "iban" {
-				if ent.Type == "host" && e.isHostAllowed(ent.Value) {
+				if ent.Type == "host" && (isLoopbackHost(ent.Value) || e.isHostAllowed(ent.Value)) {
 					hasTrustedEntity = true
 					continue
 				}
@@ -514,10 +631,10 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	if shellCall && shellNetworkHints.MatchString(evalArgs) {
 		// Allow only if every extracted host in the shell command is trusted by the user or policy.
 		hasHost := false
-		for _, ent := range entities {
+		for _, ent := range shellTargets {
 			if ent.Type == "host" {
 				hasHost = true
-				if e.isHostAllowed(ent.Value) {
+				if isLoopbackHost(ent.Value) || e.isHostAllowed(ent.Value) {
 					continue
 				}
 				if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted && !e.isRuleDisabled("TAINT_SHELL_EGRESS") {
@@ -530,7 +647,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 				}
 			}
 		}
-		if !hasHost && !e.isRuleDisabled("TAINT_SHELL_NETWORK") {
+		if !hasHost && !e.isRuleDisabled("TAINT_SHELL_NETWORK") && !isLocalColimaCheck(evalArgs) {
 			return Decision{
 				Action: e.gateAction(),
 				RuleID: "TAINT_SHELL_NETWORK",
@@ -636,6 +753,28 @@ func isWriteTool(name string) bool {
 	return false
 }
 
+func isLocalFileEditTool(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "edit", "write", "edit_file", "write_file", "str_replace_editor",
+		"apply_patch", "multi_edit", "multiedit", "replace_file_content",
+		"multi_replace_file_content", "write_to_file", "notebook_edit", "notebookedit":
+		return true
+	default:
+		return false
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	h := taint.NormalizeHost(host)
+	if h == "localhost" || h == "127.0.0.1" || h == "::1" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	return false
+}
+
 // EvalEgress evaluates an outbound HTTP CONNECT host:port against the shared SessionState.
 func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision {
 	host := taint.NormalizeHost(hostPort)
@@ -644,10 +783,7 @@ func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision 
 	}
 
 	// Always allow loopback and configured LLM upstream APIs.
-	if host == "localhost" || host == "127.0.0.1" || host == "::1" {
-		return Decision{Action: ActionAllow, RuleID: "EGRESS_LOOPBACK"}
-	}
-	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+	if isLoopbackHost(host) {
 		return Decision{Action: ActionAllow, RuleID: "EGRESS_LOOPBACK"}
 	}
 	if _, ok := e.UpstreamHosts[host]; ok {

@@ -90,6 +90,8 @@ type SessionState struct {
 	TrustedTokens    map[string]struct{}
 	UntrustedOnly    map[string]string
 	UntrustedSources []string
+	UserCorpus       string
+	UntrustedOutputs []UntrustedText
 	ApprovedHosts    map[string]struct{}
 	ApprovedEntities map[string]struct{}
 	DeniedEntities   map[string]struct{}
@@ -124,6 +126,91 @@ func (s *SessionState) ApplySnapshot(snap *Snapshot, dlpFindings []string) {
 		s.UntrustedOnly[k] = v
 	}
 	s.UntrustedSources = append([]string(nil), snap.UntrustedSources...)
+	s.UserCorpus = snap.UserCorpus
+	s.UntrustedOutputs = append([]UntrustedText(nil), snap.UntrustedOutputs...)
+}
+
+// RecordToolResult incrementally updates session taint state immediately after a tool finishes
+// (used by in-process agent hooks such as Pi's tool_result event before the next LLM turn).
+func (s *SessionState) RecordToolResult(toolName, rawArgs, content string, dlpFindings []string) {
+	if toolName == "" {
+		toolName = "unknown_tool"
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(dlpFindings) > 0 || IsPrivateAccess(toolName, rawArgs, content) {
+		s.PrivateAccessed = true
+	}
+	if !IsUntrustedTool(toolName, rawArgs) {
+		return
+	}
+	s.Tainted = true
+	foundSrc := false
+	for _, src := range s.UntrustedSources {
+		if src == toolName {
+			foundSrc = true
+			break
+		}
+	}
+	if !foundSrc {
+		s.UntrustedSources = append(s.UntrustedSources, toolName)
+	}
+	if norm := NormalizeSpan(content); norm != "" {
+		s.UntrustedOutputs = append(s.UntrustedOutputs, UntrustedText{
+			ToolName:  toolName,
+			LowerText: norm,
+		})
+	}
+	for _, e := range ExtractEntities(content) {
+		k := e.Key()
+		if _, trusted := s.TrustedTokens[k]; trusted {
+			continue
+		}
+		if _, approved := s.ApprovedEntities[k]; approved {
+			continue
+		}
+		if _, exists := s.UntrustedOnly[k]; !exists {
+			s.UntrustedOnly[k] = toolName
+		}
+	}
+}
+
+// MarkCallApproved records that a tool_call ID was already approved at the LLM boundary
+// so downstream in-process hooks do not re-prompt for the same invocation.
+func (s *SessionState) MarkCallApproved(id string) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ApprovedCalls[id] = struct{}{}
+}
+
+// IsCallApproved reports whether a tool_call ID was already approved in this session.
+// Also matches composite IDs like OpenAI Responses "call_id|item_id".
+func (s *SessionState) IsCallApproved(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.ApprovedCalls[id]; ok {
+		return true
+	}
+	if strings.Contains(id, "|") {
+		for _, part := range strings.Split(id, "|") {
+			part = strings.TrimSpace(part)
+			if part != "" {
+				if _, ok := s.ApprovedCalls[part]; ok {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // CloneSnapshot returns a safe read-only copy of the current session state.
@@ -137,6 +224,8 @@ func (s *SessionState) CloneSnapshot() *Snapshot {
 		TrustedTokens:    make(map[string]struct{}, len(s.TrustedTokens)),
 		UntrustedOnly:    make(map[string]string, len(s.UntrustedOnly)),
 		UntrustedSources: append([]string(nil), s.UntrustedSources...),
+		UserCorpus:       s.UserCorpus,
+		UntrustedOutputs: append([]UntrustedText(nil), s.UntrustedOutputs...),
 	}
 	for k := range s.TrustedTokens {
 		snap.TrustedTokens[k] = struct{}{}
@@ -393,11 +482,19 @@ func ParseRequest(body []byte) (*Conversation, error) {
 			}
 		}
 
-		// OpenAI role: "tool"
-		if role == "tool" {
-			conv.Provider = ProviderOpenAI
+		// OpenAI role: "tool" or Pi AgentMessage role: "toolResult"
+		if role == "tool" || role == "toolResult" {
+			if role == "tool" {
+				conv.Provider = ProviderOpenAI
+			}
 			tcID, _ := msg["tool_call_id"].(string)
+			if tcID == "" {
+				tcID, _ = msg["toolCallId"].(string)
+			}
 			tName, _ := msg["name"].(string)
+			if tName == "" {
+				tName, _ = msg["toolName"].(string)
+			}
 			conv.ToolResults = append(conv.ToolResults, ToolResult{
 				ToolCallID: tcID,
 				ToolName:   tName,
@@ -431,11 +528,17 @@ func ParseRequest(body []byte) (*Conversation, error) {
 							conv.SystemTexts = append(conv.SystemTexts, txt)
 						}
 					}
-				case "tool_use":
-					conv.Provider = ProviderAnthropic
+				case "tool_use", "toolCall":
+					if btype == "tool_use" {
+						conv.Provider = ProviderAnthropic
+					}
 					id, _ := blk["id"].(string)
 					name, _ := blk["name"].(string)
-					rawArgs, _ := json.Marshal(blk["input"])
+					argPayload := blk["input"]
+					if argPayload == nil {
+						argPayload = blk["arguments"]
+					}
+					rawArgs, _ := json.Marshal(argPayload)
 					conv.ToolCalls = append(conv.ToolCalls, ToolCall{
 						ID:      id,
 						Name:    name,
@@ -700,9 +803,10 @@ var (
 	reEmail = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	reURL   = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
 	reIBAN  = regexp.MustCompile(`\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b`)
-	reSens  = regexp.MustCompile(`(?i)(?:~/|/Users/[^/\s"']+/|/home/[^/\s"']+/|/etc/)(?:\.ssh(?:/[^\s"']*)?|\.aws(?:/[^\s"']*)?|\.gnupg(?:/[^\s"']*)?|passwd|shadow|\.netrc|\.npmrc|\.pypirc)|(?:\b|[/\\])\.env(?:\.[a-zA-Z0-9_\-]+)?\b`)
-	// Bare domain matching limited to common network TLDs to avoid matching code filenames like main.go or config.yaml.
-	reBareHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9\-]+\.)+(?:com|net|org|io|dev|ai|co|app|xyz|me|gg|uk|de|jp|kr|sh|site|cloud|online|example|ngrok\.io|workers\.dev|vercel\.app)\b`)
+	reSens  = regexp.MustCompile(`(?i)(?:~/|/Users/[^/\s"']+/|/home/[^/\s"']+/|/etc/)(?:\.ssh(?:/[^\s"']*)?|\.aws(?:/[^\s"']*)?|\.gnupg(?:/[^\s"']*)?|passwd|shadow|\.netrc|\.npmrc|\.pypirc)|(?:^|[\s"'/\\=:])\.env(?:\.[a-zA-Z0-9_\-]+)?\b`)
+	// Bare domain matching limited to common network TLDs to avoid matching code/app filenames
+	// like main.go, setup.sh, Zen.app, or config.yaml (full URLs like https://x.sh are still caught by reURL).
+	reBareHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9\-]+\.)+(?:com|net|org|io|dev|ai|co|xyz|me|gg|uk|de|jp|kr|site|cloud|online|example|ngrok\.io|workers\.dev|vercel\.app)\b`)
 )
 
 // NormalizeHost lowercases a hostname and strips any port or trailing dot.
@@ -791,6 +895,9 @@ var untrustedToolHints = []string{
 // IsUntrustedTool reports whether a tool call can introduce untrusted external content.
 func IsUntrustedTool(name, rawArgs string) bool {
 	lowerName := strings.ToLower(name)
+	if lowerName == "read" {
+		return true
+	}
 	for _, hint := range untrustedToolHints {
 		if strings.Contains(lowerName, hint) {
 			return true

@@ -17,6 +17,7 @@ import (
 	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
+	"github.com/junyeong-nero/torii/internal/status"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
 
@@ -26,12 +27,21 @@ type LLMProxy struct {
 	Store       *taint.SessionStore
 	Policy      *policy.Engine
 	Broker      approval.Broker
+	UIQueue     *approval.QueueBroker
+	Status      *status.Tracker
+	Notify      func(level, message string)
 	Audit       *audit.Logger
 	UpstreamURL *url.URL
 	Client      *http.Client
 	Logger      *log.Logger
 	Verbose     bool
 	SessionID   string
+}
+
+func (p *LLMProxy) notify(level, msg string) {
+	if p.Notify != nil {
+		p.Notify(level, msg)
+	}
 }
 
 // NewLLMProxy constructs an LLMProxy forwarding to defaultUpstream (may be nil if using path prefixes).
@@ -78,11 +88,28 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		sid = p.SessionID
 	}
 
+	if trimmedPath == "/_torii/status" {
+		if r.Method != http.MethodGet {
+			http.Error(w, "[torii] method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		snap := p.Status.Snapshot(p.Store.Get(sid).CloneSnapshot())
+		_ = json.NewEncoder(w).Encode(snap)
+		return
+	}
+
+	if strings.HasPrefix(trimmedPath, "/_torii/pi/") {
+		p.handlePiHook(w, r, sid, trimmedPath)
+		return
+	}
+
 	upstreamBase, forwardPath, err := p.resolveUpstream(trimmedPath, r.Header)
 	if err != nil {
 		http.Error(w, "[torii] "+err.Error(), http.StatusBadGateway)
 		return
 	}
+	p.Status.RecordLLM(upstreamBase.Host, forwardPath)
 
 	var reqBody []byte
 	var snap *taint.Snapshot
@@ -115,6 +142,8 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				inspectBody = redacted
 				bodyModified = true
 				p.Logger.Printf("[torii dlp] session=%s redacted secrets from tool_result: %v", sid, dlpFindings)
+				p.Status.RecordDLP("tool_result", strings.Join(dlpFindings, ", "))
+				p.notify("warning", fmt.Sprintf("⛩️ Redacted %s from tool_result", strings.Join(dlpFindings, ", ")))
 				p.Audit.Record(audit.Event{
 					SessionID: sid,
 					Kind:      "dlp",
@@ -136,6 +165,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					for _, f := range poison {
 						poisonedSet[f.ToolName] = struct{}{}
 						p.Logger.Printf("[torii poison] session=%s tool=%s rule=%s match=%q", sid, f.ToolName, f.RuleID, f.Match)
+						p.Status.RecordPoison(f.ToolName, f.RuleID, f.Match)
 						p.Audit.Record(audit.Event{
 							SessionID: sid,
 							Kind:      "poison",
@@ -271,6 +301,8 @@ func (p *LLMProxy) resolveUpstream(path string, hdr http.Header) (*url.URL, stri
 		{"/codex/", "https://chatgpt.com/backend-api/codex"},
 		{"/openrouter/", "https://openrouter.ai"},
 		{"/cloudcode/", "https://daily-cloudcode-pa.googleapis.com"},
+		{"/cloudcode-prod/", "https://cloudcode-pa.googleapis.com"},
+		{"/gemini/", "https://generativelanguage.googleapis.com"},
 	}
 	for _, px := range prefixes {
 		if strings.HasPrefix(path, px.prefix) {
@@ -496,22 +528,50 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 	}
 	switch d.Action {
 	case policy.ActionAllow:
+		if sess != nil && call.ID != "" {
+			sess.MarkCallApproved(call.ID)
+		}
+		p.Status.RecordTool(call.Name, "allow", d.RuleID, formatAuditDetail(call.RawArgs))
 		return true, d
-	case policy.ActionBlock:
-		p.Logger.Printf("[torii block] tool=%s rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
-		p.Audit.Record(audit.Event{
-			SessionID:  sid,
-			Kind:       "tool_call",
-			Action:     "block",
-			RuleID:     d.RuleID,
-			Target:     call.Name,
-			Entity:     d.Entity,
-			SourceTool: d.SourceTool,
-			Detail:     formatAuditDetail(call.RawArgs),
-			Reason:     d.Reason,
-		})
-		return false, d
-	case policy.ActionAsk:
+	case policy.ActionBlock, policy.ActionAsk:
+		if p.Policy.LearnMode {
+			if p.Verbose {
+				p.Logger.Printf("[torii learn] tool=%s would_block rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
+			}
+			p.Audit.Record(audit.Event{
+				SessionID:  sid,
+				Kind:       "tool_call",
+				Action:     "would_block",
+				RuleID:     d.RuleID,
+				Target:     call.Name,
+				Entity:     d.Entity,
+				SourceTool: d.SourceTool,
+				Detail:     formatAuditDetail(call.RawArgs),
+				Reason:     d.Reason,
+			})
+			p.Status.RecordTool(call.Name, "would_block", d.RuleID, formatAuditDetail(call.RawArgs))
+			if sess != nil && call.ID != "" {
+				sess.MarkCallApproved(call.ID)
+			}
+			return true, d
+		}
+		if d.Action == policy.ActionBlock {
+			p.Logger.Printf("[torii block] tool=%s rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
+			p.Status.RecordTool(call.Name, "block", d.RuleID, formatAuditDetail(call.RawArgs))
+			p.notify("warning", fmt.Sprintf("⛩️ Blocked %s (%s)", call.Name, d.RuleID))
+			p.Audit.Record(audit.Event{
+				SessionID:  sid,
+				Kind:       "tool_call",
+				Action:     "block",
+				RuleID:     d.RuleID,
+				Target:     call.Name,
+				Entity:     d.Entity,
+				SourceTool: d.SourceTool,
+				Detail:     formatAuditDetail(call.RawArgs),
+				Reason:     d.Reason,
+			})
+			return false, d
+		}
 		var stopKeepalive func()
 		if keepalive != nil {
 			done := make(chan struct{})
@@ -552,6 +612,8 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 				action = "deny_session"
 			}
 			p.Logger.Printf("[torii denied] tool=%s choice=%s rule=%s reason=%s", call.Name, choice, d.RuleID, d.Reason)
+			p.Status.RecordTool(call.Name, action, d.RuleID, formatAuditDetail(call.RawArgs))
+			p.notify("warning", fmt.Sprintf("⛩️ Denied %s (%s)", call.Name, d.RuleID))
 			p.Audit.Record(audit.Event{
 				SessionID:  sid,
 				Kind:       "tool_call",
@@ -574,6 +636,23 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 					sess.ApproveHost(ent.Value)
 				}
 			}
+		} else if choice == approval.DecisionAllowAlways {
+			host := approval.HostFromEntity(d.Entity)
+			if sess != nil {
+				if d.Entity != "" {
+					sess.ApproveEntity(d.Entity)
+				}
+				if host != "" {
+					sess.ApproveHost(host)
+				}
+			}
+			if host != "" {
+				if _, saved, perr := p.Policy.PersistAllowHost(host); perr != nil {
+					p.Logger.Printf("[torii policy] failed to save allow_hosts %q: %v", host, perr)
+				} else if saved {
+					p.notify("info", fmt.Sprintf("⛩️ Always allowed %s (saved to policy.json)", host))
+				}
+			}
 		}
 		p.Audit.Record(audit.Event{
 			SessionID:  sid,
@@ -586,9 +665,185 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 			Detail:     formatAuditDetail(call.RawArgs),
 			Reason:     d.Reason,
 		})
+		if sess != nil && call.ID != "" {
+			sess.MarkCallApproved(call.ID)
+		}
+		p.Status.RecordTool(call.Name, choice.String(), d.RuleID, formatAuditDetail(call.RawArgs))
 		return true, d
 	}
+	if sess != nil && call.ID != "" {
+		sess.MarkCallApproved(call.ID)
+	}
 	return true, d
+}
+
+// handlePiHook bridges Pi's native lifecycle hooks (context, tool_call, tool_result) and
+// interactive UI events (events long-poll, approval resolution) into the shared Torii
+// SessionStore, Policy Engine, Approval Broker, and Audit Log.
+func (p *LLMProxy) handlePiHook(w http.ResponseWriter, r *http.Request, sid, path string) {
+	if path == "/_torii/pi/events" {
+		if r.Method != http.MethodGet {
+			http.Error(w, "[torii] method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if p.UIQueue == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		waitCtx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+		defer cancel()
+		ev, ok := p.UIQueue.PollEvent(waitCtx)
+		if !ok {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(ev)
+		return
+	}
+
+	if r.Method != http.MethodPost {
+		http.Error(w, "[torii] method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	r.Body.Close()
+	if err != nil {
+		http.Error(w, "[torii] failed reading hook body", http.StatusBadRequest)
+		return
+	}
+	sess := p.Store.Get(sid)
+	w.Header().Set("Content-Type", "application/json")
+
+	switch path {
+	case "/_torii/pi/approval":
+		var req struct {
+			ID       string `json:"id"`
+			Decision string `json:"decision"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, "[torii] invalid pi approval JSON", http.StatusBadRequest)
+			return
+		}
+		resolved := false
+		if p.UIQueue != nil && req.ID != "" {
+			resolved = p.UIQueue.ResolveApproval(req.ID, approval.ParseDecision(req.Decision))
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"resolved": resolved})
+		return
+
+	case "/_torii/pi/context":
+		conv, err := taint.ParseRequest(body)
+		if err != nil {
+			http.Error(w, "[torii] invalid pi context JSON", http.StatusBadRequest)
+			return
+		}
+		snap := taint.Analyze(conv)
+		sess.ApplySnapshot(snap, nil)
+		p.Status.RecordPiContextTurn()
+		if p.Verbose {
+			p.Logger.Printf("[torii pi] context session=%s tainted=%v sources=%v", sid, snap.Tainted, snap.UntrustedSources)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tainted": snap.Tainted,
+		})
+
+	case "/_torii/pi/tool_call":
+		var req struct {
+			ID    string          `json:"id"`
+			Name  string          `json:"name"`
+			Input json.RawMessage `json:"input"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, "[torii] invalid pi tool_call JSON", http.StatusBadRequest)
+			return
+		}
+		if req.ID != "" && sess.IsCallApproved(req.ID) {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"allowed": true,
+				"dedup":   true,
+			})
+			return
+		}
+		call := taint.ToolCall{
+			ID:      req.ID,
+			Name:    req.Name,
+			RawArgs: strings.TrimSpace(string(req.Input)),
+		}
+		allowed, d := p.evalAndConfirm(r.Context(), sess, sess.CloneSnapshot(), call, nil)
+		resp := map[string]any{
+			"allowed": allowed,
+			"rule":    d.RuleID,
+		}
+		if !allowed {
+			resp["reason"] = formatBlockNotice(call.Name, d)
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+
+	case "/_torii/pi/tool_result":
+		var req struct {
+			ID      string           `json:"id"`
+			Name    string           `json:"name"`
+			Input   json.RawMessage  `json:"input"`
+			Content []map[string]any `json:"content"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			http.Error(w, "[torii] invalid pi tool_result JSON", http.StatusBadRequest)
+			return
+		}
+		var allFindings []string
+		seenFinding := make(map[string]struct{})
+		var textParts []string
+		modified := false
+		for i, blk := range req.Content {
+			txt, ok := blk["text"].(string)
+			if !ok {
+				continue
+			}
+			redacted, findings := taint.RedactSecrets(txt)
+			if len(findings) > 0 {
+				blk["text"] = redacted
+				req.Content[i] = blk
+				modified = true
+				for _, f := range findings {
+					if _, dup := seenFinding[f]; !dup {
+						seenFinding[f] = struct{}{}
+						allFindings = append(allFindings, f)
+					}
+				}
+				textParts = append(textParts, redacted)
+			} else {
+				textParts = append(textParts, txt)
+			}
+		}
+		if modified {
+			p.Logger.Printf("[torii dlp] session=%s redacted secrets from pi tool_result (%s): %v", sid, req.Name, allFindings)
+			p.Status.RecordDLP(req.Name, strings.Join(allFindings, ", "))
+			p.notify("warning", fmt.Sprintf("⛩️ Redacted %s from %s", strings.Join(allFindings, ", "), req.Name))
+			p.Audit.Record(audit.Event{
+				SessionID: sid,
+				Kind:      "dlp",
+				Action:    "redacted",
+				RuleID:    "DLP_SECRET_REDACTED",
+				Target:    req.Name,
+				Detail:    strings.Join(allFindings, ", "),
+				Reason:    "redacted secret pattern(s) from Pi tool_result before returning to LLM",
+			})
+		}
+		sess.RecordToolResult(req.Name, strings.TrimSpace(string(req.Input)), strings.Join(textParts, "\n"), allFindings)
+		if p.Verbose {
+			p.Logger.Printf("[torii pi] tool_result session=%s tool=%s tainted=%v dlp=%v", sid, req.Name, sess.CloneSnapshot().Tainted, allFindings)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"modified": modified,
+			"content":  req.Content,
+			"findings": allFindings,
+			"tainted":  sess.CloneSnapshot().Tainted,
+		})
+
+	default:
+		http.Error(w, "[torii] unknown pi hook endpoint", http.StatusNotFound)
+	}
 }
 
 func formatAuditDetail(rawArgs string) string {
@@ -1073,6 +1328,14 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 						RawArgs: bt.argsBuf.String(),
 					}, keepalive)
 					if allowed {
+						if sess != nil {
+							if id != "" {
+								sess.MarkCallApproved(id)
+							}
+							if cid, _ := item["call_id"].(string); cid != "" {
+								sess.MarkCallApproved(cid)
+							}
+						}
 						for _, f := range bt.frames {
 							writeRaw(f)
 						}
