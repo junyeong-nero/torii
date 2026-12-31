@@ -251,6 +251,13 @@ func TestEvalToolCallColimaLocalChecks(t *testing.T) {
 		rule string
 	}{
 		{"colima ssh -- df -h /var/lib/docker", "TAINT_BENIGN_LOCAL"},
+		{"python3 runs/check.py; docker ps -aq; colima ssh -- df -h /var/lib/docker; date", "TAINT_BENIGN_LOCAL"},
+		{"colima status && colima ssh -- lsblk -o NAME,SIZE", "TAINT_BENIGN_LOCAL"},
+		{"colima ssh -- cat /proc/sys/fs/binfmt_misc/rosetta", "TAINT_BENIGN_LOCAL"},
+		{"colima ssh -- sudo iptables -A DOCKER-USER", "TAINT_SHELL_NETWORK"},
+		{"colima ssh -- df -h /var/lib/docker && ssh win", "TAINT_SHELL_NETWORK"},
+		{"python3 -c 'import http.server, socketserver, urllib.parse'", "TAINT_BENIGN_LOCAL"},
+		{"python3 -c 'import urllib.parse, urllib.request'", "TAINT_SHELL_NETWORK"},
 		{"colima ssh -- sudo iptables -S DOCKER-USER", "TAINT_BENIGN_LOCAL"},
 		{"colima ssh -- test -d /var/lib/docker", "TAINT_BENIGN_LOCAL"},
 		{"test -d /var/lib/docker", "TAINT_BENIGN_LOCAL"},

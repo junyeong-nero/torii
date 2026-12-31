@@ -111,6 +111,56 @@ func TestPolicyLearnInteractive(t *testing.T) {
 	}
 }
 
+func TestProjectReviewAndPreferenceLabels(t *testing.T) {
+	t.Chdir(t.TempDir())
+	project, err := policy.ProjectDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := int64(0)
+	label := func(host, source, action string) audit.Event {
+		return audit.Event{
+			Instance: audit.Instance{ProjectID: projectID(project)}, Mode: "enforce", Kind: "egress",
+			Target: host, DecisionSource: source, Action: action, ApprovalLatencyMS: &zero,
+		}
+	}
+	p, log := learnTestFiles(t, `{"mode":"enforce"}`,
+		label("test.registry.example", "user_allow", "allow_once"),
+		label("test.registry.example", "user_allow", "allow_session"),
+		label("main.registry.example", "user_allow", "allow_always"),
+		label("bad.telemetry.test", "user_deny", "block"),
+		label("dev.telemetry.test", "user_deny", "deny_session"),
+		label("conflict.test", "user_allow", "allow_once"),
+		label("conflict.test", "user_deny", "block"),
+		label("new.registry.example", "timeout", "block"),
+		audit.Event{Kind: "egress", Target: "legacy.example", Action: "block"},
+		audit.Event{Instance: audit.Instance{ProjectID: "other"}, Kind: "egress", Target: "other.example", Action: "would_block"},
+	)
+	args := []string{"learn", "--project", "--classify", "--file", p, "--audit-log", log}
+	var out bytes.Buffer
+	if err := runPolicyWithInput(append(args, "--apply"), strings.NewReader(""), &out); err == nil {
+		t.Fatal("classification should never enable bulk apply")
+	}
+	if err := runPolicyWithInput(append(args, "-i"), strings.NewReader("1\ny\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "2 allowed, 2 denied") || !strings.Contains(out.String(), "[allow-like]") || strings.Contains(out.String(), "other.example") || strings.Contains(out.String(), "legacy.example") {
+		t.Fatal(out.String())
+	}
+	cfg, _, err := policy.LoadConfig(p, true)
+	if err != nil || len(cfg.AllowHosts) != 0 || !slices.Equal(cfg.ProjectAllowHosts[project], []string{"new.registry.example"}) {
+		t.Fatalf("unexpected policy %+v: %v", cfg, err)
+	}
+}
+
+func TestLearnUnlabeledHistoryAbstains(t *testing.T) {
+	var out bytes.Buffer
+	annotateHostPreferences([]audit.Event{{Action: "allow_session"}, {Action: "would_block"}, {Action: "block"}}, nil, &out)
+	if !strings.Contains(out.String(), "Insufficient labels") {
+		t.Fatal(out.String())
+	}
+}
+
 func TestPolicyLearnInteractiveNoWrites(t *testing.T) {
 	const initial = `{"mode":"learn"}`
 	path, log := learnTestFiles(t, initial, audit.Event{Kind: "egress", Action: "would_block", Target: "registry.npmjs.org"})

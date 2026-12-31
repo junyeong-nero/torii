@@ -38,6 +38,8 @@ type Count struct {
 // Registration is persisted while a Torii instance is alive so `torii status`
 // can discover active sessions without a background daemon.
 type Registration struct {
+	InstanceID string    `json:"instance_id,omitempty"`
+	Version    string    `json:"version,omitempty"`
 	PID        int       `json:"pid"`
 	Agent      string    `json:"agent"`
 	CWD        string    `json:"cwd"`
@@ -51,6 +53,9 @@ type Registration struct {
 // Snapshot is the JSON payload returned by GET /_torii/status.
 type Snapshot struct {
 	Registration
+	SavedMode        string           `json:"saved_mode,omitempty"`
+	PolicyState      string           `json:"policy_state,omitempty"`
+	VersionState     string           `json:"version_state,omitempty"`
 	Tainted          bool             `json:"tainted"`
 	PrivateAccessed  bool             `json:"private_accessed"`
 	UntrustedSources []string         `json:"untrusted_sources,omitempty"`

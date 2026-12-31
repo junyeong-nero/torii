@@ -72,9 +72,9 @@ Borrowing the battle-tested onboarding model of SELinux (`permissive` → `audit
 2. **Review suggestions (`torii policy learn -i`)** *(implemented)*
    - Select individual hosts and confirm before saving. Category hints help separate development infrastructure from browser traffic, but neither frequency nor category establishes trust.
 3. **Enforce (`torii policy mode enforce`)** *(implemented)*
-   - Restart wrappers to load the new policy. Existing sessions retain their startup mode.
+   - Running wrappers reload policy rules and switch to enforcement unless explicitly pinned. A downgrade to learn mode requires a restart.
 
-Future work: evaluate optional offline classification and surface repeated `judge_allow` decisions for manual review. Never promote a host automatically.
+`torii policy learn --classify` offers optional offline hostname preference hints. Future work: measure these hints on held-out operator labels and surface repeated `judge_allow` decisions for manual review. Never promote a host automatically.
 
 ---
 
@@ -114,7 +114,7 @@ Self-training a binary classifier directly on a developer's own logs is appealin
 
 Two safer local personalization paths fit Torii's architecture:
 
-- **Path A — Pure-Go lightweight linear classifier (zero external deps):** Train an offline TF-IDF / n-gram logistic regression model contrasting **operator-confirmed safe logs** (`allow_session`, `allow_always`, `torii policy learn`) against a **built-in synthetic attack & red-team corpus** (AgentDojo + obfuscated shell/exfil payloads). Captures per-developer repo/host/command patterns with zero GPU or external runtime, while staying strictly below Tier 1 hard-block rules.
+- **Path A — Pure-Go lightweight linear classifier:** The first implementation learns hostname similarity from explicit human allow and deny decisions, not from blocked events or tool arguments. It predicts a review preference, not malicious intent. It never runs on the proxy path. Evaluate any extension to command classification separately with labeled benign actions and a held-out synthetic red-team corpus.
 - **Path B — Frozen pretrained small model + local few-shot / threshold calibration:** Keep weights of a pretrained guard model (`shellkeeper-0.6b`, `Qwen3-1.7B`, etc.) frozen, retrieve top-K operator-confirmed allow/deny examples as in-context boundaries, and calibrate only the risk threshold locally. Avoids local fine-tuning infrastructure and stays trivially reversible by editing a JSON file.
 
 ---

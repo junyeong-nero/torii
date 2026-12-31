@@ -704,6 +704,8 @@ func TestPiEventsBridgeApprovalAndAllowAlways(t *testing.T) {
 	lp, _ := NewLLMProxy(store, eng, qb, "")
 	lp.UIQueue = qb
 	lp.Notify = qb.Notify
+	lp.Audit, _ = audit.Open(filepath.Join(t.TempDir(), "audit.jsonl"))
+	lp.Audit.Instance = audit.Instance{InstanceID: "worker1", PID: 123, Agent: "pi", Version: "test", Project: "sample"}
 	proxySrv := httptest.NewServer(lp)
 	defer proxySrv.Close()
 
@@ -762,6 +764,11 @@ func TestPiEventsBridgeApprovalAndAllowAlways(t *testing.T) {
 		t.Fatalf("poller error: %v", err)
 	}
 
+	events, err := audit.ReadEvents(lp.Audit.Path(), audit.Filter{})
+	if err != nil || len(events) != 1 || events[0].Instance != lp.Audit.Instance || events[0].Source != "pi_hook" || events[0].CallID != "c_gh" || events[0].Mode != "enforce" || events[0].DecisionSource != "user_allow" || events[0].ApprovalLatencyMS == nil {
+		t.Fatalf("approval audit: %+v, %v", events, err)
+	}
+
 	// Verify github.com was persisted into policy.json.
 	cfg, loaded, err := policy.LoadConfig(policyFile, true)
 	if err != nil || !loaded || len(cfg.AllowHosts) != 1 || cfg.AllowHosts[0] != "github.com" {
@@ -802,5 +809,8 @@ func TestLearnModeAllowsAndRecordsWouldBlock(t *testing.T) {
 	events, err := audit.ReadEvents(auditFile, audit.Filter{})
 	if err != nil || len(events) != 1 || events[0].Action != "would_block" || events[0].RuleID != "TAINT_UNTRUSTED_ARG" {
 		t.Fatalf("expected single would_block audit event, got %+v (err=%v)", events, err)
+	}
+	if ev := events[0]; ev.Mode != "learn" || ev.DecisionSource != "learn" || ev.ApprovalLatencyMS != nil {
+		t.Fatalf("unexpected learn audit metadata: %+v", ev)
 	}
 }

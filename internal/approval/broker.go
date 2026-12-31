@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -15,6 +16,26 @@ import (
 // DefaultTimeout is how long Hold & Ask waits before failing closed.
 const DefaultTimeout = 60 * time.Second
 
+// Decision source values returned by DecisionSource.
+const (
+	SourceUserAllow    = "user_allow"
+	SourceUserDeny     = "user_deny"
+	SourceTimeout      = "timeout"
+	SourceCanceled     = "canceled"
+	SourceUIError      = "ui_error"
+	SourceScreenLocked = "screen_locked"
+	SourceUnavailable  = "unavailable"
+)
+
+// Sentinel errors distinguishing fail-closed approval outcomes from explicit user denials.
+var (
+	ErrTimeout      = errors.New("approval timed out")
+	ErrCanceled     = errors.New("approval canceled")
+	ErrUIError      = errors.New("approval UI error")
+	ErrScreenLocked = errors.New("approval screen locked")
+	ErrUnavailable  = errors.New("approval broker unavailable")
+)
+
 // Decision captures the developer's choice for a held boundary crossing.
 type Decision int
 
@@ -24,6 +45,9 @@ const (
 	DecisionAllowSession
 	DecisionAllowAlways
 	DecisionDenySession
+	DecisionTimeout
+	DecisionCanceled
+	DecisionUIError
 )
 
 // Allowed reports whether the held action should proceed.
@@ -42,12 +66,20 @@ func (d Decision) String() string {
 		return "allow_always"
 	case DecisionDenySession:
 		return "deny_session"
+	case DecisionTimeout:
+		return "timeout"
+	case DecisionCanceled:
+		return "canceled"
+	case DecisionUIError:
+		return "ui_error"
 	default:
 		return "deny"
 	}
 }
 
 // ParseDecision parses a string decision value (e.g. from the Pi UI hook bridge).
+// Explicit non-user outcomes ("timeout", "canceled", "ui_error") and unknown inputs
+// never become user denials and always remain fail-closed.
 func ParseDecision(raw string) Decision {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "allow_once":
@@ -56,11 +88,92 @@ func ParseDecision(raw string) Decision {
 		return DecisionAllowSession
 	case "allow_always":
 		return DecisionAllowAlways
+	case "deny":
+		return DecisionDeny
 	case "deny_session":
 		return DecisionDenySession
+	case "timeout":
+		return DecisionTimeout
+	case "canceled":
+		return DecisionCanceled
+	case "ui_error":
+		return DecisionUIError
 	default:
-		return DecisionDeny
+		return DecisionUIError
 	}
+}
+
+// DecisionSource classifies why an approval request was allowed or denied.
+func DecisionSource(b Broker, d Decision, err error) string {
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrScreenLocked):
+			return SourceScreenLocked
+		case errors.Is(err, ErrUnavailable):
+			return SourceUnavailable
+		case errors.Is(err, ErrTimeout), errors.Is(err, context.DeadlineExceeded):
+			return SourceTimeout
+		case errors.Is(err, ErrCanceled), errors.Is(err, context.Canceled):
+			return SourceCanceled
+		case errors.Is(err, ErrUIError):
+			return SourceUIError
+		default:
+			return SourceUIError
+		}
+	}
+
+	switch d {
+	case DecisionAllowOnce, DecisionAllowSession, DecisionAllowAlways:
+		return SourceUserAllow
+	case DecisionTimeout:
+		return SourceTimeout
+	case DecisionCanceled:
+		return SourceCanceled
+	case DecisionUIError:
+		return SourceUIError
+	case DecisionDeny, DecisionDenySession:
+		if isUnavailableBroker(b) {
+			return SourceUnavailable
+		}
+		return SourceUserDeny
+	default:
+		return SourceUIError
+	}
+}
+
+func isUnavailableBroker(b Broker) bool {
+	if b == nil {
+		return true
+	}
+	switch v := b.(type) {
+	case DenyAllBroker:
+		return true
+	case *DenyAllBroker:
+		return true
+	case *TTYBroker:
+		return v == nil
+	case *DialogBroker:
+		return v == nil
+	case *QueueBroker:
+		return v == nil
+	case FuncBroker:
+		return v == nil
+	default:
+		return false
+	}
+}
+
+func wrapContextErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrTimeout, err)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%w: %w", ErrCanceled, err)
+	}
+	return fmt.Errorf("%w: %w", ErrUIError, err)
 }
 
 // HostFromEntity returns the bare hostname when entity is of the form "host:<hostname>".
@@ -103,7 +216,7 @@ type Broker interface {
 type DenyAllBroker struct{}
 
 func (DenyAllBroker) Approve(_ context.Context, _ Request) (Decision, error) {
-	return DecisionDeny, nil
+	return DecisionDeny, ErrUnavailable
 }
 
 // FuncBroker adapts a function to the Broker interface (useful in tests).
@@ -264,6 +377,10 @@ func (b *TTYBroker) Approve(ctx context.Context, req Request) (Decision, error) 
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.reader == nil || b.out == nil {
+		return DecisionDeny, ErrUnavailable
+	}
+
 	timeout := req.Timeout
 	if timeout <= 0 {
 		timeout = b.Timeout
@@ -289,44 +406,54 @@ func (b *TTYBroker) Approve(ctx context.Context, req Request) (Decision, error) 
 
 	select {
 	case <-waitCtx.Done():
-		fmt.Fprintf(b.out, "\n%s\n", b.style("33", "  ⏱ timed out -> denied (fail-closed)"))
-		return DecisionDeny, waitCtx.Err()
-	case res := <-ch:
-		if res.err != nil && res.line == "" {
-			fmt.Fprintf(b.out, "\n%s\n", b.style("31", "  ✗ closed -> denied"))
-			return DecisionDeny, res.err
+		if errors.Is(waitCtx.Err(), context.Canceled) {
+			fmt.Fprintf(b.out, "\n%s\n", b.style("33", "  ✗ canceled -> denied (fail-closed)"))
+		} else {
+			fmt.Fprintf(b.out, "\n%s\n", b.style("33", "  ⏱ timed out -> denied (fail-closed)"))
 		}
-		d := parseTTYChoice(res.line, req.Entity != "", HostFromEntity(req.Entity) != "")
+		return DecisionDeny, wrapContextErr(waitCtx.Err())
+	case res := <-ch:
+		if res.err != nil && (res.line == "" || !errors.Is(res.err, io.EOF)) {
+			fmt.Fprintf(b.out, "\n%s\n", b.style("31", "  ✗ closed -> denied"))
+			return DecisionDeny, fmt.Errorf("%w: %w", ErrUIError, res.err)
+		}
+		d, err := parseTTYChoice(res.line, req.Entity != "", HostFromEntity(req.Entity) != "")
+		if err != nil {
+			b.renderOutcome(DecisionDeny, req)
+			return DecisionDeny, err
+		}
 		b.renderOutcome(d, req)
 		return d, nil
 	}
 }
 
-func parseTTYChoice(raw string, allowSessionScope, allowAlwaysHost bool) Decision {
+func parseTTYChoice(raw string, allowSessionScope, allowAlwaysHost bool) (Decision, error) {
 	ans := strings.TrimSpace(strings.ToLower(raw))
 	switch ans {
 	case "a", "y", "yes", "allow":
-		return DecisionAllowOnce
+		return DecisionAllowOnce, nil
 	case "s", "session", "trust":
 		if allowSessionScope {
-			return DecisionAllowSession
+			return DecisionAllowSession, nil
 		}
-		return DecisionAllowOnce
+		return DecisionAllowOnce, nil
 	case "p", "always", "persist":
 		if allowAlwaysHost {
-			return DecisionAllowAlways
+			return DecisionAllowAlways, nil
 		}
 		if allowSessionScope {
-			return DecisionAllowSession
+			return DecisionAllowSession, nil
 		}
-		return DecisionAllowOnce
+		return DecisionAllowOnce, nil
 	case "x", "block", "never":
 		if allowSessionScope {
-			return DecisionDenySession
+			return DecisionDenySession, nil
 		}
-		return DecisionDeny
+		return DecisionDeny, nil
+	case "", "d", "n", "no", "deny":
+		return DecisionDeny, nil
 	default:
-		return DecisionDeny
+		return DecisionDeny, fmt.Errorf("%w: unrecognized TTY choice", ErrUIError)
 	}
 }
 

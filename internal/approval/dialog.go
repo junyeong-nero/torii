@@ -18,11 +18,11 @@ const macOSDialogScript = `on run argv
 	set dlgTimeout to (item 3 of argv) as integer
 	set mode to (item 4 of argv)
 	if mode is "host" then
-		display dialog dlgBody with title dlgTitle buttons {"Deny", "Always Allow", "Allow Once"} default button "Deny" cancel button "Deny" with icon caution giving up after dlgTimeout
+		display dialog dlgBody with title dlgTitle buttons {"Deny", "Always Allow", "Allow Once"} default button "Deny" with icon caution giving up after dlgTimeout
 	else if mode is "session" then
-		display dialog dlgBody with title dlgTitle buttons {"Deny", "Trust Session", "Allow Once"} default button "Deny" cancel button "Deny" with icon caution giving up after dlgTimeout
+		display dialog dlgBody with title dlgTitle buttons {"Deny", "Trust Session", "Allow Once"} default button "Deny" with icon caution giving up after dlgTimeout
 	else
-		display dialog dlgBody with title dlgTitle buttons {"Deny", "Allow Once"} default button "Deny" cancel button "Deny" with icon caution giving up after dlgTimeout
+		display dialog dlgBody with title dlgTitle buttons {"Deny", "Allow Once"} default button "Deny" with icon caution giving up after dlgTimeout
 	end if
 end run`
 
@@ -96,7 +96,7 @@ func (b *DialogBroker) Approve(ctx context.Context, req Request) (Decision, erro
 	defer b.mu.Unlock()
 
 	if b.screenLocked != nil && b.screenLocked(ctx) {
-		return DecisionDeny, nil
+		return DecisionDeny, ErrScreenLocked
 	}
 
 	timeout := req.Timeout
@@ -132,14 +132,21 @@ func (b *DialogBroker) Approve(ctx context.Context, req Request) (Decision, erro
 	}
 	out, err := runner(waitCtx, args)
 	if waitCtx.Err() != nil {
-		return DecisionDeny, waitCtx.Err()
+		return DecisionDeny, wrapContextErr(waitCtx.Err())
 	}
-	// Clicking "Deny" or pressing Esc exits osascript with status 1 ("User canceled").
-	// Treat any non-zero exit or unrecognized output as fail-closed Deny.
+	// Keep Deny a normal button so a click is distinguishable from a canceled dialog.
 	if err != nil {
-		return DecisionDeny, nil
+		if isDialogUserCanceled(out) {
+			return DecisionDeny, fmt.Errorf("%w: %w", ErrCanceled, err)
+		}
+		return DecisionDeny, fmt.Errorf("%w: %w", ErrUIError, err)
 	}
-	return parseDialogOutput(out, req.Entity != "", HostFromEntity(req.Entity) != ""), nil
+	return parseDialogOutput(out, req.Entity != "", HostFromEntity(req.Entity) != "")
+}
+
+func isDialogUserCanceled(out string) bool {
+	lower := strings.ToLower(out)
+	return strings.Contains(lower, "user canceled") || strings.Contains(lower, "(-128)")
 }
 
 func formatDialogBody(req Request) string {
@@ -161,18 +168,21 @@ func formatDialogBody(req Request) string {
 	return strings.TrimSpace(sb.String())
 }
 
-func parseDialogOutput(out string, allowSession, allowAlways bool) Decision {
+func parseDialogOutput(out string, allowSession, allowAlways bool) (Decision, error) {
 	if strings.Contains(out, "gave up:true") {
-		return DecisionDeny
+		return DecisionDeny, ErrTimeout
 	}
 	if strings.Contains(out, "button returned:Allow Once") {
-		return DecisionAllowOnce
+		return DecisionAllowOnce, nil
 	}
 	if allowAlways && strings.Contains(out, "button returned:Always Allow") {
-		return DecisionAllowAlways
+		return DecisionAllowAlways, nil
 	}
 	if allowSession && strings.Contains(out, "button returned:Trust Session") {
-		return DecisionAllowSession
+		return DecisionAllowSession, nil
 	}
-	return DecisionDeny
+	if strings.Contains(out, "button returned:Deny") {
+		return DecisionDeny, nil
+	}
+	return DecisionDeny, fmt.Errorf("%w: unrecognized dialog output", ErrUIError)
 }

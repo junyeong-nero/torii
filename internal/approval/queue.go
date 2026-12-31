@@ -116,6 +116,9 @@ func (q *QueueBroker) ResolveApproval(id string, d Decision) bool {
 // and waits for ResolveApproval; otherwise it delegates immediately to Fallback.
 func (q *QueueBroker) Approve(ctx context.Context, req Request) (Decision, error) {
 	if !q.HasSubscribers() {
+		if q.Fallback == nil {
+			return DecisionDeny, ErrUnavailable
+		}
 		return q.Fallback.Approve(ctx, req)
 	}
 
@@ -124,6 +127,9 @@ func (q *QueueBroker) Approve(ctx context.Context, req Request) (Decision, error
 	defer q.approveMu.Unlock()
 
 	if !q.HasSubscribers() {
+		if q.Fallback == nil {
+			return DecisionDeny, ErrUnavailable
+		}
 		return q.Fallback.Approve(ctx, req)
 	}
 
@@ -143,6 +149,9 @@ func (q *QueueBroker) Approve(ctx context.Context, req Request) (Decision, error
 	ch := make(chan Decision, 1)
 
 	q.mu.Lock()
+	if q.waiters == nil {
+		q.waiters = make(map[string]chan Decision)
+	}
 	q.waiters[id] = ch
 	q.mu.Unlock()
 
@@ -172,13 +181,24 @@ func (q *QueueBroker) Approve(ctx context.Context, req Request) (Decision, error
 	select {
 	case q.events <- ev:
 	case <-waitCtx.Done():
-		return DecisionDeny, waitCtx.Err()
+		return DecisionDeny, wrapContextErr(waitCtx.Err())
 	}
 
 	select {
 	case d := <-ch:
-		return d, nil
+		switch d {
+		case DecisionAllowOnce, DecisionAllowSession, DecisionAllowAlways, DecisionDeny, DecisionDenySession:
+			return d, nil
+		case DecisionTimeout:
+			return DecisionDeny, ErrTimeout
+		case DecisionCanceled:
+			return DecisionDeny, ErrCanceled
+		case DecisionUIError:
+			return DecisionDeny, ErrUIError
+		default:
+			return DecisionDeny, ErrUIError
+		}
 	case <-waitCtx.Done():
-		return DecisionDeny, waitCtx.Err()
+		return DecisionDeny, wrapContextErr(waitCtx.Err())
 	}
 }

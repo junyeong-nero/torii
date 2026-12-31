@@ -1,12 +1,16 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"unicode"
@@ -14,23 +18,20 @@ import (
 	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
+	"github.com/junyeong-nero/torii/internal/status"
 )
 
 func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag, modeFlag string, headless bool, logger *log.Logger) (*policy.Engine, *audit.Logger, string, error) {
 	eng := policy.NewEngine(headless)
 
 	policyPath, explicitPolicy := policy.ResolveConfigPath(policyFlag)
-	eng.SetPolicyPath(policyPath)
 	cfg, loaded, err := policy.LoadConfig(policyPath, explicitPolicy)
 	if err != nil {
 		return nil, nil, "", err
 	}
-	if loaded {
-		eng.ApplyConfig(cfg)
-		if logger != nil {
-			logger.Printf("[torii policy] loaded %s (mode=%s allow_hosts=%d deny_hosts=%d allow_tools=%d deny_tools=%d disabled_rules=%d)",
-				policyPath, effectiveModeLabel(eng.LearnMode), len(cfg.AllowHosts), len(cfg.DenyHosts), len(cfg.AllowTools), len(cfg.DenyTools), len(cfg.DisabledRules))
-		}
+	project, err := policy.ProjectDir()
+	if err != nil {
+		return nil, nil, "", err
 	}
 
 	modeVal := strings.ToLower(strings.TrimSpace(modeFlag))
@@ -38,14 +39,17 @@ func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag, modeFlag strin
 		modeVal = strings.ToLower(strings.TrimSpace(os.Getenv("TORII_MODE")))
 	}
 	switch modeVal {
-	case "":
-		// keep value loaded from policy.json (default enforce)
-	case "enforce":
-		eng.LearnMode = false
-	case "learn", "observe", "audit":
-		eng.LearnMode = true
+	case "", "enforce", "learn":
+	case "observe", "audit":
+		modeVal = "learn"
 	default:
 		return nil, nil, "", fmt.Errorf("invalid mode %q (want enforce or learn)", modeVal)
+	}
+
+	eng.ConfigureRuntime(policyPath, project, modeVal, cfg, loaded)
+	if loaded && logger != nil {
+		logger.Printf("[torii policy] loaded %s (mode=%s allow_hosts=%d project_hosts=%d deny_hosts=%d)",
+			policyPath, eng.Mode(), len(cfg.AllowHosts), len(cfg.ProjectAllowHosts[project]), len(cfg.DenyHosts))
 	}
 
 	effectivePrompt := strings.TrimSpace(promptFlag)
@@ -62,11 +66,25 @@ func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag, modeFlag strin
 	return eng, auditLog, effectivePrompt, nil
 }
 
-func effectiveModeLabel(learn bool) string {
-	if learn {
-		return "learn"
+func projectID(dir string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(dir)))[:24]
+}
+
+func runtimeRegistration(agent, prompt string, llm, egress net.Listener, eng *policy.Engine, logger *audit.Logger) status.Registration {
+	cwd := eng.Project()
+	reg := status.Registration{
+		InstanceID: rand.Text(), Version: version, PID: os.Getpid(), Agent: agent,
+		CWD: cwd, LLMAddr: llm.Addr().String(), EgressAddr: egress.Addr().String(),
+		PromptMode: prompt, Mode: eng.Mode(),
 	}
-	return "enforce"
+	if logger != nil {
+		logger.Instance = audit.Instance{
+			InstanceID: reg.InstanceID, PID: reg.PID, Version: version,
+			Agent: agent, Project: filepath.Base(cwd), ProjectID: projectID(cwd),
+		}
+		logger.Mode = eng.Mode
+	}
+	return reg
 }
 
 func runLog(args []string, out io.Writer) error {
@@ -179,6 +197,15 @@ func renderLogLine(out io.Writer, ev audit.Event, color bool) {
 		ev.RuleID,
 		boldStart, ev.Target, boldEnd,
 	)
+	if ev.InstanceID != "" {
+		fmt.Fprintf(out, "  [%s/%s pid=%d %s %s]", ev.Agent, ev.Project, ev.PID, ev.Mode, ev.Source)
+	}
+	if ev.DecisionSource != "" {
+		fmt.Fprintf(out, "  %s", ev.DecisionSource)
+		if ev.ApprovalLatencyMS != nil {
+			fmt.Fprintf(out, " (%dms)", *ev.ApprovalLatencyMS)
+		}
+	}
 	if ev.SourceTool != "" {
 		fmt.Fprintf(out, "  %s(from %s)%s", dimStart, ev.SourceTool, dimEnd)
 	}
@@ -270,6 +297,8 @@ func runPolicyWithInput(args []string, in io.Reader, out io.Writer) error {
 	fs.BoolVar(&learn.apply, "apply", false, "write suggested allow_hosts to policy.json (for learn)")
 	fs.BoolVar(&learn.enforce, "enforce", false, "also switch mode to enforce when saving learned hosts")
 	if sub == "learn" {
+		fs.BoolVar(&learn.classify, "classify", false, "show local preference hints from explicit human decisions")
+		fs.BoolVar(&learn.project, "project", false, "review and save only for this launch directory")
 		fs.BoolVar(&learn.interactive, "interactive", false, "select and confirm hosts before saving")
 		fs.BoolVar(&learn.interactive, "i", false, "shorthand for --interactive")
 	}
@@ -361,6 +390,9 @@ func runPolicyWithInput(args []string, in io.Reader, out io.Writer) error {
 		if learn.interactive && learn.apply {
 			return fmt.Errorf("torii policy learn: --interactive (-i) and --apply cannot be combined")
 		}
+		if learn.classify && learn.apply {
+			return fmt.Errorf("torii policy learn: --classify is for review, not --apply")
+		}
 		return runPolicyLearn(path, *auditFile, learn, in, out)
 
 	default:
@@ -369,12 +401,13 @@ func runPolicyWithInput(args []string, in io.Reader, out io.Writer) error {
 }
 
 type learnOptions struct {
-	apply, enforce, interactive bool
+	apply, enforce, interactive, project, classify bool
 }
 
 type learnedHost struct {
 	name  string
 	count int
+	hint  string
 }
 
 func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reader, out io.Writer) error {
@@ -391,8 +424,24 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 		return err
 	}
 
+	project := ""
+	if opts.project {
+		project, err = policy.ProjectDir()
+		if err != nil {
+			return err
+		}
+		id := projectID(project)
+		filtered := events[:0]
+		for _, ev := range events {
+			if ev.ProjectID == id {
+				filtered = append(filtered, ev)
+			}
+		}
+		events = filtered
+		fmt.Fprintf(out, "Project scope: %s (unscoped legacy events excluded)\n", project)
+	}
 	eng := policy.NewEngine(true)
-	eng.ApplyConfig(cfg)
+	eng.ConfigureRuntime(policyPath, project, "", cfg, true)
 
 	deniedHosts := make(map[string]bool)
 	hostCounts := make(map[string]int)
@@ -434,7 +483,7 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 		if deniedHosts[h] || eng.EvalEgress(nil, h).RuleID != "EGRESS_NO_SESSION" {
 			continue
 		}
-		hosts = append(hosts, learnedHost{h, c})
+		hosts = append(hosts, learnedHost{name: h, count: c})
 	}
 	sort.Slice(hosts, func(i, j int) bool {
 		if hosts[i].count != hosts[j].count {
@@ -445,13 +494,16 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 
 	fmt.Fprintf(out, "Torii Policy Learn (%s)\n", auditPath)
 	fmt.Fprintf(out, "  Reviewed %d blocked/would_block events\n", totalInspected)
+	if opts.classify {
+		annotateHostPreferences(events, hosts, out)
+	}
 
 	if len(hosts) == 0 {
 		fmt.Fprintln(out, "\nNo new host allowlist suggestions found.")
 	} else if !opts.interactive {
 		fmt.Fprintln(out, "\nSuggested allow_hosts:")
 		for _, it := range hosts {
-			fmt.Fprintf(out, "  %-32s %dx\n", it.name, it.count)
+			fmt.Fprintf(out, "  %-32s %dx%s\n", it.name, it.count, it.hint)
 		}
 	}
 
@@ -471,7 +523,7 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 		}
 		addedCount := 0
 		for _, it := range hosts {
-			added, err := policy.AddAllowHostToFile(policyPath, it.name)
+			added, err := policy.AddScopedHost(policyPath, it.name, project)
 			if err != nil {
 				return err
 			}
@@ -491,6 +543,10 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 
 	if len(hosts) > 0 {
 		fmt.Fprintln(out, "\nNext steps:")
+		if opts.project {
+			fmt.Fprintln(out, "  Review and select hosts:        torii policy learn --project -i")
+			return nil
+		}
 		fmt.Fprintln(out, "  Review and select hosts:        torii policy learn -i")
 		fmt.Fprintln(out, "  Apply all suggestions:          torii policy learn --apply")
 		fmt.Fprintln(out, "  Apply and switch to enforce:    torii policy learn --apply --enforce")
@@ -503,16 +559,32 @@ func runAllow(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("allow", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	filePath := fs.String("file", "", "policy.json path (default: ~/.config/torii/policy.json)")
+	local := fs.Bool("project", false, "scope to wrappers launched from this directory")
 	if err := fs.Parse(args); err != nil {
 		return fmt.Errorf("torii allow: %w", err)
 	}
 	hosts := fs.Args()
 	if len(hosts) == 0 {
-		return fmt.Errorf("usage: torii allow [--file <path>] <host> [<host2>...]")
+		return fmt.Errorf("usage: torii allow [--file <path>] [--project] <host> [<host2>...]")
 	}
 	path, _ := policy.ResolveConfigPath(*filePath)
 	if path == "" {
 		return fmt.Errorf("policy config disabled (TORII_POLICY=none); pass --file <path>")
+	}
+	// flag stops at the first host. Never silently turn a misplaced --project into a global grant.
+	for _, host := range hosts {
+		if strings.HasPrefix(strings.TrimSpace(host), "-") {
+			return fmt.Errorf("torii allow: put flags before hosts (torii allow --project <host>)")
+		}
+	}
+	project := ""
+	if *local {
+		var err error
+		project, err = policy.ProjectDir()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Project scope: %s\n", project)
 	}
 	for _, h := range hosts {
 		h = strings.TrimSpace(h)
@@ -526,7 +598,7 @@ func runAllow(args []string, out io.Writer) error {
 		if idx := strings.IndexAny(h, "/:"); idx != -1 {
 			h = h[:idx]
 		}
-		added, err := policy.AddAllowHostToFile(path, h)
+		added, err := policy.AddScopedHost(path, h, project)
 		if err != nil {
 			return err
 		}

@@ -12,8 +12,25 @@ import (
 	"time"
 )
 
+// Instance identifies a running wrapper, independently of the provider's session ID.
+type Instance struct {
+	InstanceID string `json:"instance_id,omitempty"`
+	PID        int    `json:"pid,omitempty"`
+	Agent      string `json:"agent,omitempty"`
+	Version    string `json:"version,omitempty"`
+	Project    string `json:"project,omitempty"`
+	ProjectID  string `json:"project_id,omitempty"`
+}
+
 // Event represents a single structured Torii security audit entry written as JSONL.
 type Event struct {
+	Instance
+	Mode              string `json:"mode,omitempty"`
+	Source            string `json:"source,omitempty"`
+	CallID            string `json:"call_id,omitempty"`
+	DecisionSource    string `json:"decision_source,omitempty"`
+	ApprovalLatencyMS *int64 `json:"approval_latency_ms,omitempty"`
+
 	Timestamp  time.Time `json:"ts"`
 	SessionID  string    `json:"session"`
 	Kind       string    `json:"kind"`   // "tool_call", "egress", "dlp", "poison"
@@ -91,6 +108,10 @@ func expandHome(p string) string {
 // Logger appends JSONL security events to a file safely across goroutines.
 // A nil *Logger is a safe no-op.
 type Logger struct {
+	// Set once at startup, before either listener starts.
+	Instance Instance
+	Mode     func() string
+
 	mu   sync.Mutex
 	path string
 }
@@ -127,6 +148,12 @@ func (l *Logger) Path() string {
 func (l *Logger) Record(ev Event) {
 	if l == nil || l.path == "" {
 		return
+	}
+	if l.Instance.InstanceID != "" {
+		ev.Instance = l.Instance
+	}
+	if ev.Mode == "" && l.Mode != nil {
+		ev.Mode = l.Mode()
 	}
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()

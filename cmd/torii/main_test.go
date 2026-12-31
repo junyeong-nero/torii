@@ -171,6 +171,44 @@ func TestRunAllowAddsAndNormalizesHost(t *testing.T) {
 	}
 }
 
+func TestAllowProjectAndModeOverride(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	p := filepath.Join(dir, "policy.json")
+	var out bytes.Buffer
+	if err := runAllow([]string{"--file", p, "registry.example", "--project"}, &out); err == nil {
+		t.Fatal("misplaced scope flag must not add a global host")
+	}
+	if err := runAllow([]string{"--project", "--file", p, "registry.example"}, &out); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _, err := policy.LoadConfig(p, true)
+	project, _ := policy.ProjectDir()
+	if err != nil || len(cfg.AllowHosts) != 0 || len(cfg.ProjectAllowHosts[project]) != 1 {
+		t.Fatalf("unexpected project scope: %+v, %v", cfg, err)
+	}
+	t.Setenv("TORII_MODE", "learn")
+	eng, _, _, err := loadRuntimePolicyAndAudit(p, "none", "", "", true, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if active, saved, state := eng.PolicyStatus(); active != "learn" || saved != "enforce" || state != "override" {
+		t.Fatalf("unexpected policy status: %s/%s/%s", active, saved, state)
+	}
+}
+
+func TestStatusMismatch(t *testing.T) {
+	s := status.Snapshot{Registration: status.Registration{Version: "old", Mode: "enforce"}, SavedMode: "learn", PolicyState: "restart_required"}
+	annotateStatus(&s)
+	var out bytes.Buffer
+	renderStatusView(&out, []status.Snapshot{s}, 0, false, false)
+	for _, want := range []string{"version=old", "mismatch", "saved=learn", "restart_required"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("missing %q: %s", want, out.String())
+		}
+	}
+}
+
 func TestRunStatusTextAndJSON(t *testing.T) {
 	sessDir := t.TempDir()
 	tr := status.NewTracker(status.Registration{
@@ -230,7 +268,7 @@ func TestRunStatusTextAndJSON(t *testing.T) {
 		t.Fatalf("runStatus json: %v", err)
 	}
 	var snaps []status.Snapshot
-	if err := json.Unmarshal(jsonOut.Bytes(), &snaps); err != nil || len(snaps) != 1 || snaps[0].Agent != "pi" {
+	if err := json.Unmarshal(jsonOut.Bytes(), &snaps); err != nil || len(snaps) != 1 || snaps[0].Agent != "pi" || snaps[0].VersionState != "unknown" || snaps[0].PolicyState != "unknown" {
 		t.Fatalf("unexpected torii status --json output: %s (err=%v)", jsonOut.String(), err)
 	}
 }

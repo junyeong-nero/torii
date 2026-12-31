@@ -7,10 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/junyeong-nero/torii/internal/approval"
+	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
@@ -48,6 +50,10 @@ func TestConnectProxyBlocksTaintedHostAndAllowsApproved(t *testing.T) {
 	})
 
 	cp := NewConnectProxy(store, eng, broker, "default")
+	cp.Audit, err = audit.Open(filepath.Join(t.TempDir(), "audit.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	// Redirect any dialed address to our local echo server.
 	cp.Dial = func(ctx context.Context, network, _ string) (net.Conn, error) {
 		var d net.Dialer
@@ -96,6 +102,10 @@ func TestConnectProxyBlocksTaintedHostAndAllowsApproved(t *testing.T) {
 	code, body, _ := sendConnect("evil.example:443")
 	if code != http.StatusForbidden || !strings.Contains(body, "EGRESS_TAINTED_HOST") {
 		t.Fatalf("expected 403 EGRESS_TAINTED_HOST, got %d (%s)", code, body)
+	}
+	events, err := audit.ReadEvents(cp.Audit.Path(), audit.Filter{})
+	if err != nil || len(events) != 1 || events[0].DecisionSource != "user_deny" || events[0].ApprovalLatencyMS == nil || events[0].Source != "egress_proxy" || events[0].Mode != "enforce" {
+		t.Fatalf("egress denial audit: %+v, %v", events, err)
 	}
 
 	// 4. Tainted + user approves for session -> 200 Connection Established & tunnel works

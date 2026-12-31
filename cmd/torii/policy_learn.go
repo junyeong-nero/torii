@@ -6,14 +6,72 @@ import (
 	"io"
 	"net"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
+	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/audit"
+	"github.com/junyeong-nero/torii/internal/classifier"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
 
+// Use one vote per host. Neither automatic blocks nor the model's own output
+// are training labels. Discard hosts with conflicting human decisions.
+func annotateHostPreferences(events []audit.Event, hosts []learnedHost, out io.Writer) {
+	votes := make(map[string]int)
+	for _, ev := range events {
+		if ev.Mode != "enforce" || ev.ApprovalLatencyMS == nil {
+			continue
+		}
+		raw := approval.HostFromEntity(ev.Entity)
+		if ev.Kind == "egress" {
+			raw = ev.Target
+		} else if ev.Kind != "tool_call" {
+			continue
+		}
+		h := normalizeLearnHost(raw)
+		if h == "" || net.ParseIP(h) != nil {
+			continue
+		}
+		switch ev.DecisionSource {
+		case approval.SourceUserAllow:
+			if ev.Action == "allow_once" || ev.Action == "allow_session" || ev.Action == "allow_always" {
+				votes[h] |= 1
+			}
+		case approval.SourceUserDeny:
+			if ev.Action == "block" || ev.Action == "deny_session" {
+				votes[h] |= 2
+			}
+		}
+	}
+	var allowed, denied []string
+	for h, vote := range votes {
+		switch vote {
+		case 1:
+			allowed = append(allowed, h)
+		case 2:
+			denied = append(denied, h)
+		}
+	}
+	sort.Strings(allowed)
+	sort.Strings(denied)
+	fmt.Fprintf(out, "  Reviewed labels: %d allowed, %d denied (distinct hosts)\n", len(allowed), len(denied))
+	model := classifier.Train(allowed, denied)
+	if model == nil {
+		fmt.Fprintln(out, "  Insufficient labels: need at least two hosts per class. No hints shown.")
+		return
+	}
+	fmt.Fprintln(out, "  Local name similarity only, not a safety verdict.")
+	for i := range hosts {
+		hosts[i].hint = "  [" + model.Hint(hosts[i].name) + "]"
+	}
+}
+
 func isExplicitHostDenial(ev audit.Event) bool {
+	if ev.DecisionSource == approval.SourceUserDeny {
+		return true
+	}
 	switch ev.RuleID {
 	case "POLICY_DENIED_HOST", "EGRESS_POLICY_DENIED_HOST", "EGRESS_DENIED_HOST", "TAINT_DENIED_ENTITY":
 		return true
@@ -91,7 +149,7 @@ func reviewLearnHosts(in io.Reader, out io.Writer, path string, hosts []learnedH
 
 	fmt.Fprintln(w, "\nSuggested allow_hosts (categories are hints only):")
 	for i, host := range hosts {
-		fmt.Fprintf(w, "  %d. %-32s %dx  [%s]\n", i+1, host.name, host.count, learnHostCategory(host.name))
+		fmt.Fprintf(w, "  %d. %-32s %dx  [%s]%s\n", i+1, host.name, host.count, learnHostCategory(host.name), host.hint)
 	}
 	fmt.Fprint(w, "Select host numbers separated by commas (none selected; Enter to cancel): ")
 	answer, err := readAnswer()

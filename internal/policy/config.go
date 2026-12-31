@@ -22,6 +22,8 @@ type Config struct {
 	DisabledRules       []string `json:"disabled_rules"`
 	DefaultPrompt       string   `json:"default_prompt,omitempty"`
 	AuditLog            string   `json:"audit_log,omitempty"`
+
+	ProjectAllowHosts map[string][]string `json:"project_allow_hosts,omitempty"`
 }
 
 // DefaultConfigPath returns ~/.config/torii/policy.json unless TORII_POLICY overrides it.
@@ -89,13 +91,18 @@ func LoadConfig(path string, required bool) (Config, bool, error) {
 func ParseConfig(raw []byte) (Config, error) {
 	var cfg Config
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		return cfg, nil
+	if len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return cfg, fmt.Errorf("expected one JSON policy object")
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, err
+	}
+	for project := range cfg.ProjectAllowHosts {
+		if !filepath.IsAbs(project) || filepath.Clean(project) != project {
+			return Config{}, fmt.Errorf("project_allow_hosts requires clean absolute paths: %q", project)
+		}
 	}
 	if m := strings.ToLower(strings.TrimSpace(cfg.Mode)); m != "" {
 		switch m {
@@ -158,6 +165,11 @@ func WriteStarterConfig(path string, force bool) error {
 // in the given policy.json file, creating the file if it does not yet exist.
 // Returns added=false if the exact pattern is already present.
 func AddAllowHostToFile(path, host string) (added bool, err error) {
+	return AddScopedHost(path, host, "")
+}
+
+// AddScopedHost scopes a host to the launch directory, or globally for an empty project.
+func AddScopedHost(path, host, project string) (added bool, err error) {
 	p := expandHome(strings.TrimSpace(path))
 	h := strings.ToLower(strings.TrimSpace(host))
 	if p == "" {
@@ -171,12 +183,26 @@ func AddAllowHostToFile(path, host string) (added bool, err error) {
 	if err != nil {
 		return false, err
 	}
-	for _, existing := range cfg.AllowHosts {
+	allowed := cfg.AllowHosts
+	if project != "" {
+		if !filepath.IsAbs(project) || filepath.Clean(project) != project {
+			return false, fmt.Errorf("invalid project path %q", project)
+		}
+		allowed = cfg.ProjectAllowHosts[project]
+	}
+	for _, existing := range allowed {
 		if strings.ToLower(strings.TrimSpace(existing)) == h {
 			return false, nil
 		}
 	}
-	cfg.AllowHosts = append(cfg.AllowHosts, h)
+	if project == "" {
+		cfg.AllowHosts = append(allowed, h)
+	} else {
+		if cfg.ProjectAllowHosts == nil {
+			cfg.ProjectAllowHosts = make(map[string][]string)
+		}
+		cfg.ProjectAllowHosts[project] = append(allowed, h)
+	}
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return false, fmt.Errorf("create policy dir: %w", err)
 	}

@@ -24,6 +24,7 @@ const (
 
 // Decision explains why a tool call or egress connection was allowed, held, or blocked.
 type Decision struct {
+	Mode       string
 	Action     Action
 	RuleID     string
 	Reason     string
@@ -45,6 +46,7 @@ type Engine struct {
 	LearnMode           bool
 	UpstreamHosts       map[string]struct{}
 	policyPath          string
+	runtime             runtimePolicy
 	allowHosts          []string
 	denyHosts           []string
 	allowTools          map[string]struct{}
@@ -78,13 +80,18 @@ func NewEngine(headless bool) *Engine {
 func (e *Engine) ApplyConfig(cfg Config) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if cfg.Mode == "learn" {
-		e.LearnMode = true
-	} else if cfg.Mode == "enforce" {
-		e.LearnMode = false
-	}
+	e.applyConfigLocked(cfg)
+}
+
+func (e *Engine) applyConfigLocked(cfg Config) {
+	e.LearnMode = cfg.Mode == "learn"
 	e.allowHosts = nil
 	for _, h := range cfg.AllowHosts {
+		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+			e.allowHosts = append(e.allowHosts, h)
+		}
+	}
+	for _, h := range cfg.ProjectAllowHosts[e.runtime.project] {
 		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
 			e.allowHosts = append(e.allowHosts, h)
 		}
@@ -168,9 +175,8 @@ func (e *Engine) PersistAllowHost(host string) (path string, saved bool, err err
 	return p, added, nil
 }
 
+// isHostAllowed is called with the evaluation read lock held.
 func (e *Engine) isHostAllowed(host string) bool {
-	e.mu.RLock()
-	defer e.mu.RUnlock()
 	for _, pat := range e.allowHosts {
 		if matchHostPattern(pat, host) {
 			return true
@@ -281,24 +287,31 @@ var destructiveShellPatterns = []struct {
 var shellNetworkHints = regexp.MustCompile(`(?i)\b(?:curl|wget|nc|ncat|netcat|ssh|scp|rsync|ftp|sftp|telnet|httpie|invoke-webrequest|invoke-restmethod|dig|nslookup|drill)\b|/dev/(?:tcp|udp)/|\b(?:urllib|requests\.(?:post|put|get|request)|http\.client|httpx|aiohttp|axios|net\.connect|socket\.(?:socket|create_connection))\b|fetch\(`)
 
 var (
-	colimaLocalCheckRe = regexp.MustCompile(`^[ \t]*colima[ \t]+ssh[ \t]+--[ \t]+(?:sudo[ \t]+)?(?:(?:df[ \t]+-h|test[ \t]+-d)[ \t]+/[A-Za-z0-9_./-]*|iptables[ \t]+-S[ \t]+[A-Za-z0-9_-]+)[ \t]*$`)
-	localSearchRe      = regexp.MustCompile(`^[ \t]*rg[ \t]+-n[ \t]+'[A-Za-z0-9_|.-]+'[ \t]+[A-Za-z0-9_./-]+[ \t]*\|[ \t]*head[ \t]+-[0-9]+[ \t]*;`)
-	colimaTempDirRe    = regexp.MustCompile(`^[ \t]*tmp=\$\(mktemp -d "\$HOME/[A-Za-z0-9_-]+\.X{6}"\)[ \t]*&&[ \t]*colima ssh -- test -d "\$tmp"[ \t]*$`)
+	colimaLocalCheckRe = regexp.MustCompile(`^[ \t]*colima[ \t]+ssh[ \t]+--[ \t]+(?:sudo[ \t]+)?(?:` +
+		`(?:df[ \t]+-h|test[ \t]+-d)[ \t]+/[A-Za-z0-9_./-]*|iptables[ \t]+-S[ \t]+[A-Za-z0-9_-]+|` +
+		`lsblk(?:[ \t]+-o[ \t]+[A-Za-z0-9_:,-]+)?|cat[ \t]+/proc/sys/fs/binfmt_misc/[A-Za-z0-9_-]+)[ \t]*$`)
+	shellSeparatorRe = regexp.MustCompile(`;|&&|\|\||\n`)
+	urlParseRe       = regexp.MustCompile(`\burllib\.parse\b`)
+	colimaTempDirRe  = regexp.MustCompile(`^[ \t]*tmp=\$\(mktemp -d "\$HOME/[A-Za-z0-9_-]+\.X{6}"\)[ \t]*&&[ \t]*colima ssh -- test -d "\$tmp"[ \t]*$`)
 )
 
-// Require every command to be a local check. The only allowed substitution
-// creates the temporary directory that the VM then tests for existence.
-func isLocalColimaCheck(cmd string) bool {
-	if colimaTempDirRe.MatchString(cmd) {
-		return true
+// Exclude only the local hints, not the entire command that contains them.
+func hasShellNetworkHint(cmd string) bool {
+	if strings.Contains(cmd, "urllib.parse") {
+		cmd = urlParseRe.ReplaceAllString(cmd, " ")
 	}
-	cmd = strings.TrimPrefix(cmd, localSearchRe.FindString(cmd))
-	for part := range strings.SplitSeq(cmd, ";") {
-		if !colimaLocalCheckRe.MatchString(part) {
-			return false
+	if !strings.Contains(cmd, "colima") {
+		return shellNetworkHints.MatchString(cmd)
+	}
+	if colimaTempDirRe.MatchString(cmd) {
+		return false
+	}
+	for _, part := range shellSeparatorRe.Split(cmd, -1) {
+		if shellNetworkHints.MatchString(part) && !colimaLocalCheckRe.MatchString(part) {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 var (
@@ -449,8 +462,40 @@ func (e *Engine) isExternalSink(name string) bool {
 	return false
 }
 
-// EvalToolCall evaluates a single assistant tool invocation against the session provenance snapshot.
+func (e *Engine) Mode() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.modeLocked()
+}
+
+func (e *Engine) modeLocked() string {
+	if e.LearnMode {
+		return "learn"
+	}
+	return "enforce"
+}
+
+// AutomaticSource distinguishes a headless prompt from an unconditional policy denial.
+func (e *Engine) AutomaticSource(d Decision) string {
+	if d.Mode == "learn" {
+		return "learn"
+	}
+	if e.Headless && !strings.Contains(d.RuleID, "DENIED") && d.RuleID != "EGRESS_INVALID_HOST" {
+		return "headless"
+	}
+	return "policy"
+}
+
+// EvalToolCall captures the rule and its mode under the same lock.
 func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decision {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	d := e.evalToolCall(snap, call)
+	d.Mode = e.modeLocked()
+	return d
+}
+
+func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decision {
 	// 0. Policy-level hard denies apply even on clean sessions and override allow lists.
 	if e.isToolDenied(call.Name) {
 		return Decision{
@@ -628,7 +673,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		}
 	}
 
-	if shellCall && shellNetworkHints.MatchString(evalArgs) {
+	if shellCall && hasShellNetworkHint(evalArgs) {
 		// Allow only if every extracted host in the shell command is trusted by the user or policy.
 		hasHost := false
 		for _, ent := range shellTargets {
@@ -647,7 +692,7 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 				}
 			}
 		}
-		if !hasHost && !e.isRuleDisabled("TAINT_SHELL_NETWORK") && !isLocalColimaCheck(evalArgs) {
+		if !hasHost && !e.isRuleDisabled("TAINT_SHELL_NETWORK") {
 			return Decision{
 				Action: e.gateAction(),
 				RuleID: "TAINT_SHELL_NETWORK",
@@ -777,6 +822,14 @@ func isLoopbackHost(host string) bool {
 
 // EvalEgress evaluates an outbound HTTP CONNECT host:port against the shared SessionState.
 func (e *Engine) EvalEgress(sess *taint.SessionState, hostPort string) Decision {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	d := e.evalEgress(sess, hostPort)
+	d.Mode = e.modeLocked()
+	return d
+}
+
+func (e *Engine) evalEgress(sess *taint.SessionState, hostPort string) Decision {
 	host := taint.NormalizeHost(hostPort)
 	if host == "" {
 		return Decision{Action: ActionBlock, RuleID: "EGRESS_INVALID_HOST", Reason: "empty host"}

@@ -76,20 +76,18 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	decision := p.Policy.EvalEgress(sess, target)
 	switch decision.Action {
 	case policy.ActionBlock, policy.ActionAsk:
-		if p.Policy.LearnMode {
+		ev := audit.Event{
+			SessionID: sid, Kind: "egress", Source: "egress_proxy", Mode: decision.Mode,
+			RuleID: decision.RuleID, Target: target, Entity: decision.Entity,
+			SourceTool: decision.SourceTool, Reason: decision.Reason,
+			DecisionSource: p.Policy.AutomaticSource(decision),
+		}
+		if decision.Mode == "learn" {
 			if p.Verbose {
 				p.Logger.Printf("[torii learn] egress would_block %s (%s): %s", target, decision.RuleID, decision.Reason)
 			}
-			p.Audit.Record(audit.Event{
-				SessionID:  sid,
-				Kind:       "egress",
-				Action:     "would_block",
-				RuleID:     decision.RuleID,
-				Target:     target,
-				Entity:     decision.Entity,
-				SourceTool: decision.SourceTool,
-				Reason:     decision.Reason,
-			})
+			ev.Action = "would_block"
+			p.Audit.Record(ev)
 			p.Status.RecordEgress(target, "would_block", decision.RuleID)
 			if r.Method == http.MethodConnect {
 				p.handleConnect(w, r, target)
@@ -99,19 +97,12 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if decision.Action == policy.ActionBlock {
-			p.Audit.Record(audit.Event{
-				SessionID:  sid,
-				Kind:       "egress",
-				Action:     "block",
-				RuleID:     decision.RuleID,
-				Target:     target,
-				Entity:     decision.Entity,
-				SourceTool: decision.SourceTool,
-				Reason:     decision.Reason,
-			})
+			ev.Action = "block"
+			p.Audit.Record(ev)
 			p.reject(w, target, decision)
 			return
 		}
+		started := time.Now()
 		choice, err := p.Broker.Approve(r.Context(), approval.Request{
 			Kind:       "egress",
 			Target:     target,
@@ -120,6 +111,9 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			Entity:     decision.Entity,
 			SourceTool: decision.SourceTool,
 		})
+		elapsed := time.Since(started).Milliseconds()
+		ev.ApprovalLatencyMS = &elapsed
+		ev.DecisionSource = approval.DecisionSource(p.Broker, choice, err)
 		if err != nil || !choice.Allowed() {
 			action := "block"
 			if choice == approval.DecisionDenySession {
@@ -128,16 +122,8 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					sess.DenyEntity(decision.Entity)
 				}
 			}
-			p.Audit.Record(audit.Event{
-				SessionID:  sid,
-				Kind:       "egress",
-				Action:     action,
-				RuleID:     decision.RuleID,
-				Target:     target,
-				Entity:     decision.Entity,
-				SourceTool: decision.SourceTool,
-				Reason:     decision.Reason,
-			})
+			ev.Action = action
+			p.Audit.Record(ev)
 			p.reject(w, target, decision)
 			return
 		}
@@ -160,16 +146,8 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		p.Audit.Record(audit.Event{
-			SessionID:  sid,
-			Kind:       "egress",
-			Action:     choice.String(),
-			RuleID:     decision.RuleID,
-			Target:     target,
-			Entity:     decision.Entity,
-			SourceTool: decision.SourceTool,
-			Reason:     decision.Reason,
-		})
+		ev.Action = choice.String()
+		p.Audit.Record(ev)
 	}
 
 	if p.Verbose {

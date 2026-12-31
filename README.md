@@ -70,7 +70,7 @@ torii status -w                 # watch until Ctrl+C
 torii status --agent pi --json  # filter by agent
 ```
 
-Restart existing wrappers and `serve` after upgrading to pick up the new binary and hooks.
+Restart existing wrappers and `serve` after upgrading to pick up the new binary and hooks. `status` flags versions that differ from the CLI and reports older sessions without version metadata as `unknown`.
 
 ### Wrapper Flags (`claude` / `codex` / `pi` / `agy`)
 
@@ -99,12 +99,20 @@ You can review existing blocks without turning off enforcement:
 ```bash
 torii policy learn       # preview suggestions from the audit log; no writes
 torii policy learn -i    # or: torii policy learn --interactive
+torii policy learn -i --project   # review only this directory's events
+torii allow --project build.example.com  # trust only in this directory
 ```
 
 Interactive review lists numbered hosts with category hints. Enter the numbers you trust, separated by commas (for example, `1,3`), or leave the selection blank to cancel. Review the selected hosts and confirm with `y` or `yes` to add them to `allow_hosts`. With `torii policy learn -i --enforce`, the preview also shows the mode change. If you cancel or there are no suggestions, the mode stays unchanged.
 
 - To save known hosts directly, use `torii allow api.github.com registry.npmjs.org`.
 - `torii policy learn --apply` adds all suggestions without selection. Add `--enforce` to also set the saved mode to `enforce`. `--apply` and `-i` are mutually exclusive. **Review every suggestion first**: a blocked host may be malicious.
+
+`--project` uses the **exact physical directory** where you launch Torii. Run the review or `allow` from that same directory. Entries live in `project_allow_hosts` in your user policy, never in repository files. Child directories and other worktrees do not inherit them. Project review excludes old events without a project ID. Without `--project`, changes are global, including **Always Allow** in prompts.
+
+### Optional: local review hints
+
+`torii policy learn --classify` (also with `-i` or `--project`) compares hostnames with previous human approvals and denials. It needs at least two distinct hosts on each side. Repeated decisions count once, conflicting labels are discarded, and automatic blocks, timeouts and legacy events are not labels. `allow-like` and `deny-like` mean name similarity, **not safety**. The classifier runs locally during review only, never preselects hosts or changes policy decisions, and cannot be combined with `--apply`.
 
 ### Optional: observe a trusted workflow
 
@@ -114,11 +122,11 @@ Interactive review lists numbered hosts with category hints. Enter the numbers y
 torii policy mode          # show the saved mode (default: enforce)
 torii policy mode learn    # change the default for new processes
 torii pi                   # run a trusted task, then exit
-torii policy mode enforce  # restore enforcement for new processes
+torii policy mode enforce  # also updates running sessions unless pinned
 torii policy learn -i      # review the audit log and confirm selected hosts
 ```
 
-For one run, use `torii pi --torii-mode learn` instead of changing the file. Mode flags (`--mode` for `serve` and `wrap`) override `TORII_MODE`, which overrides the file. **Restart existing wrappers and `serve` after policy edits**: changing the saved mode or allowlist does not update running sessions.
+For one run, use `torii pi --torii-mode learn` instead of changing the file. Mode flags (`--mode` for `serve` and `wrap`) override `TORII_MODE`, which overrides the file. Wrappers and `serve` check the policy file every second. Rule and allowlist changes apply to subsequent checks. Switching from `learn` to `enforce` applies live unless the mode was explicitly pinned. **An enforcing process never switches to learn mode automatically.** Restart to opt into a downgrade or change the prompt backend or audit destination. Invalid or removed files leave the last valid policy active; check `torii status` for `invalid`, `override` or `restart_required`.
 
 ---
 
@@ -157,7 +165,7 @@ Example `~/.config/torii/policy.json`:
 
 ## Audit Log (`torii log`)
 
-By default, Torii writes decisions requiring intervention, `would_block` events, redactions, and tool-description filtering events to `~/.config/torii/audit.jsonl`. Status and audit details can contain sensitive command arguments. Review them before sharing.
+By default, Torii writes decisions requiring intervention, `would_block` events, redactions, and tool-description filtering events to `~/.config/torii/audit.jsonl`. New events identify the wrapper instance, PID, agent, version, project name and ID, active mode and event source. Tool events include the call ID when available. `decision_source` distinguishes human decisions from automatic blocks, timeouts, cancellations and UI failures. `approval_latency_ms` records broker time. Status and audit details can contain sensitive command arguments. Review them before sharing.
 
 ```bash
 torii log                        # last 30 security events

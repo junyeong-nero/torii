@@ -89,8 +89,9 @@ Usage:
   torii status [-w|--watch]      Inspect live wrapped agents, traffic, hosts & taint state
   torii log [flags]              Inspect persistent security audit log (~/.config/torii/audit.jsonl)
   torii policy <init|show|check|path|mode|learn>  Manage ~/.config/torii/policy.json & adaptive learning
-  torii policy learn [-i]        Review audit suggestions; -i selects hosts interactively
-  torii allow <host...>          Permanently add host(s) to allow_hosts in policy.json
+  torii policy learn [-i] [--project] [--classify]
+                                 Review host suggestions with optional local preference hints
+  torii allow [--project] <host...>  Trust hosts globally or in this launch directory
   torii version                  Print Torii version
 
 Wrapper flags (claude / codex / pi / agy):
@@ -173,6 +174,8 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	stopWatching := eng.Watch()
+	defer stopWatching()
 	broker, activePrompt := selectBroker(*headless, effectivePrompt, false)
 
 	lp, err := proxy.NewLLMProxy(store, eng, broker, *upstream)
@@ -198,16 +201,7 @@ func runServe(args []string) error {
 		return fmt.Errorf("listen egress proxy %s: %w", *egressAddr, err)
 	}
 
-	cwd, _ := os.Getwd()
-	reg := status.Registration{
-		PID:        os.Getpid(),
-		Agent:      "serve",
-		CWD:        cwd,
-		LLMAddr:    llmLn.Addr().String(),
-		EgressAddr: egressLn.Addr().String(),
-		PromptMode: activePrompt,
-		Mode:       effectiveModeLabel(eng.LearnMode),
-	}
+	reg := runtimeRegistration("serve", activePrompt, llmLn, egressLn, eng, auditLog)
 	tracker := status.NewTracker(reg)
 	lp.Status = tracker
 	ep.Status = tracker
@@ -333,6 +327,8 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	if err != nil {
 		return err
 	}
+	stopWatching := eng.Watch()
+	defer stopWatching()
 	broker, activePrompt := selectBroker(headless, effectivePrompt, true)
 
 	var piQueue *approval.QueueBroker
@@ -376,20 +372,11 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	}
 	defer egressLn.Close()
 
-	cwd, _ := os.Getwd()
 	agentLabel := kind
 	if agentLabel == "wrap" || agentLabel == "" {
 		agentLabel = filepath.Base(bin)
 	}
-	reg := status.Registration{
-		PID:        os.Getpid(),
-		Agent:      agentLabel,
-		CWD:        cwd,
-		LLMAddr:    llmLn.Addr().String(),
-		EgressAddr: egressLn.Addr().String(),
-		PromptMode: activePrompt,
-		Mode:       effectiveModeLabel(eng.LearnMode),
-	}
+	reg := runtimeRegistration(agentLabel, activePrompt, llmLn, egressLn, eng, auditLog)
 	tracker := status.NewTracker(reg)
 	lp.Status = tracker
 	ep.Status = tracker
@@ -462,7 +449,7 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	cmd.Env = mergeEnv(os.Environ(), envOverrides)
 
 	if verbose {
-		fmt.Fprintf(os.Stderr, "[torii ⛩️] wrapping %s (mode=%s, llm=%s, egress=%s, prompt=%s)\n", bin, effectiveModeLabel(eng.LearnMode), llmBase, egressBase, activePrompt)
+		fmt.Fprintf(os.Stderr, "[torii ⛩️] wrapping %s (mode=%s, llm=%s, egress=%s, prompt=%s)\n", bin, eng.Mode(), llmBase, egressBase, activePrompt)
 	}
 	return cmd.Run()
 }
@@ -567,7 +554,8 @@ func writePiProxyExtension(llmBase string) (string, error) {
       add("Always Deny " + ev.entity + " (this session)", "deny_session");
     }
     const timeoutMs = Math.max(5, Number(ev.timeout_sec) || 60) * 1000;
-    let decision = "deny";
+    const started = Date.now();
+    let decision = "canceled";
     try {
       const picked = await ctx.ui.select(formatApprovalPrompt(ev), options, {
         timeout: timeoutMs,
@@ -575,8 +563,12 @@ func writePiProxyExtension(llmBase string) (string, error) {
       });
       if (picked && map.has(picked)) {
         decision = map.get(picked);
+      } else if (Date.now() - started >= timeoutMs) {
+        decision = "timeout";
       }
-    } catch {}
+    } catch {
+      decision = "ui_error";
+    }
     try {
       await post("/_torii/pi/approval", { id: ev.id, decision });
     } catch {}

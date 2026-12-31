@@ -95,6 +95,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		snap := p.Status.Snapshot(p.Store.Get(sid).CloneSnapshot())
+		snap.Mode, snap.SavedMode, snap.PolicyState = p.Policy.PolicyStatus()
 		_ = json.NewEncoder(w).Encode(snap)
 		return
 	}
@@ -147,6 +148,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				p.Audit.Record(audit.Event{
 					SessionID: sid,
 					Kind:      "dlp",
+					Source:    "llm_proxy",
 					Action:    "redacted",
 					RuleID:    "DLP_SECRET_REDACTED",
 					Target:    "tool_result",
@@ -169,6 +171,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 						p.Audit.Record(audit.Event{
 							SessionID: sid,
 							Kind:      "poison",
+							Source:    "llm_proxy",
 							Action:    "stripped",
 							RuleID:    f.RuleID,
 							Target:    f.ToolName,
@@ -514,6 +517,10 @@ func copyResponsePassthroughReader(w http.ResponseWriter, resp *http.Response, b
 }
 
 func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState, snap *taint.Snapshot, call taint.ToolCall, keepalive func()) (bool, policy.Decision) {
+	return p.evalFrom(ctx, sess, snap, call, keepalive, "llm_proxy")
+}
+
+func (p *LLMProxy) evalFrom(ctx context.Context, sess *taint.SessionState, snap *taint.Snapshot, call taint.ToolCall, keepalive func(), source string) (bool, policy.Decision) {
 	effSnap := snap
 	if sess != nil {
 		effSnap = sess.ApplySessionDecisions(snap)
@@ -534,22 +541,19 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 		p.Status.RecordTool(call.Name, "allow", d.RuleID, formatAuditDetail(call.RawArgs))
 		return true, d
 	case policy.ActionBlock, policy.ActionAsk:
-		if p.Policy.LearnMode {
+		ev := audit.Event{
+			SessionID: sid, Kind: "tool_call", Source: source, Mode: d.Mode, CallID: call.ID,
+			RuleID: d.RuleID, Target: call.Name, Entity: d.Entity, SourceTool: d.SourceTool,
+			Detail: formatAuditDetail(call.RawArgs), Reason: d.Reason,
+			DecisionSource: p.Policy.AutomaticSource(d),
+		}
+		if d.Mode == "learn" {
 			if p.Verbose {
 				p.Logger.Printf("[torii learn] tool=%s would_block rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
 			}
-			p.Audit.Record(audit.Event{
-				SessionID:  sid,
-				Kind:       "tool_call",
-				Action:     "would_block",
-				RuleID:     d.RuleID,
-				Target:     call.Name,
-				Entity:     d.Entity,
-				SourceTool: d.SourceTool,
-				Detail:     formatAuditDetail(call.RawArgs),
-				Reason:     d.Reason,
-			})
-			p.Status.RecordTool(call.Name, "would_block", d.RuleID, formatAuditDetail(call.RawArgs))
+			ev.Action = "would_block"
+			p.Audit.Record(ev)
+			p.Status.RecordTool(call.Name, ev.Action, d.RuleID, ev.Detail)
 			if sess != nil && call.ID != "" {
 				sess.MarkCallApproved(call.ID)
 			}
@@ -559,17 +563,8 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 			p.Logger.Printf("[torii block] tool=%s rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
 			p.Status.RecordTool(call.Name, "block", d.RuleID, formatAuditDetail(call.RawArgs))
 			p.notify("warning", fmt.Sprintf("⛩️ Blocked %s (%s)", call.Name, d.RuleID))
-			p.Audit.Record(audit.Event{
-				SessionID:  sid,
-				Kind:       "tool_call",
-				Action:     "block",
-				RuleID:     d.RuleID,
-				Target:     call.Name,
-				Entity:     d.Entity,
-				SourceTool: d.SourceTool,
-				Detail:     formatAuditDetail(call.RawArgs),
-				Reason:     d.Reason,
-			})
+			ev.Action = "block"
+			p.Audit.Record(ev)
 			return false, d
 		}
 		var stopKeepalive func()
@@ -591,6 +586,7 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 				}
 			}()
 		}
+		started := time.Now()
 		choice, err := p.Broker.Approve(ctx, approval.Request{
 			Kind:       "tool_use",
 			Target:     call.Name,
@@ -600,6 +596,9 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 			Entity:     d.Entity,
 			SourceTool: d.SourceTool,
 		})
+		elapsed := time.Since(started).Milliseconds()
+		ev.ApprovalLatencyMS = &elapsed
+		ev.DecisionSource = approval.DecisionSource(p.Broker, choice, err)
 		if stopKeepalive != nil {
 			stopKeepalive()
 		}
@@ -614,17 +613,8 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 			p.Logger.Printf("[torii denied] tool=%s choice=%s rule=%s reason=%s", call.Name, choice, d.RuleID, d.Reason)
 			p.Status.RecordTool(call.Name, action, d.RuleID, formatAuditDetail(call.RawArgs))
 			p.notify("warning", fmt.Sprintf("⛩️ Denied %s (%s)", call.Name, d.RuleID))
-			p.Audit.Record(audit.Event{
-				SessionID:  sid,
-				Kind:       "tool_call",
-				Action:     action,
-				RuleID:     d.RuleID,
-				Target:     call.Name,
-				Entity:     d.Entity,
-				SourceTool: d.SourceTool,
-				Detail:     formatAuditDetail(call.RawArgs),
-				Reason:     d.Reason,
-			})
+			ev.Action = action
+			p.Audit.Record(ev)
 			return false, d
 		}
 		if choice == approval.DecisionAllowSession && sess != nil {
@@ -654,17 +644,8 @@ func (p *LLMProxy) evalAndConfirm(ctx context.Context, sess *taint.SessionState,
 				}
 			}
 		}
-		p.Audit.Record(audit.Event{
-			SessionID:  sid,
-			Kind:       "tool_call",
-			Action:     choice.String(),
-			RuleID:     d.RuleID,
-			Target:     call.Name,
-			Entity:     d.Entity,
-			SourceTool: d.SourceTool,
-			Detail:     formatAuditDetail(call.RawArgs),
-			Reason:     d.Reason,
-		})
+		ev.Action = choice.String()
+		p.Audit.Record(ev)
 		if sess != nil && call.ID != "" {
 			sess.MarkCallApproved(call.ID)
 		}
@@ -770,7 +751,7 @@ func (p *LLMProxy) handlePiHook(w http.ResponseWriter, r *http.Request, sid, pat
 			Name:    req.Name,
 			RawArgs: strings.TrimSpace(string(req.Input)),
 		}
-		allowed, d := p.evalAndConfirm(r.Context(), sess, sess.CloneSnapshot(), call, nil)
+		allowed, d := p.evalFrom(r.Context(), sess, sess.CloneSnapshot(), call, nil, "pi_hook")
 		resp := map[string]any{
 			"allowed": allowed,
 			"rule":    d.RuleID,
@@ -823,6 +804,8 @@ func (p *LLMProxy) handlePiHook(w http.ResponseWriter, r *http.Request, sid, pat
 			p.Audit.Record(audit.Event{
 				SessionID: sid,
 				Kind:      "dlp",
+				Source:    "pi_hook",
+				CallID:    req.ID,
 				Action:    "redacted",
 				RuleID:    "DLP_SECRET_REDACTED",
 				Target:    req.Name,

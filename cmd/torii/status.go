@@ -17,6 +17,20 @@ import (
 	"github.com/junyeong-nero/torii/internal/status"
 )
 
+func annotateStatus(s *status.Snapshot) {
+	switch s.Version {
+	case "":
+		s.VersionState = "unknown"
+	case version:
+		s.VersionState = "current"
+	default:
+		s.VersionState = "mismatch"
+	}
+	if s.PolicyState == "" {
+		s.PolicyState = "unknown"
+	}
+}
+
 func runStatus(args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -43,6 +57,9 @@ func runStatus(args []string, out io.Writer) error {
 
 	renderOnce := func(ctx context.Context) error {
 		snaps := status.Discover(ctx, dir)
+		for i := range snaps {
+			annotateStatus(&snaps[i])
+		}
 		if f := strings.ToLower(strings.TrimSpace(*agentFilter)); f != "" {
 			filtered := snaps[:0]
 			for _, s := range snaps {
@@ -157,6 +174,19 @@ func renderStatusView(out io.Writer, snaps []status.Snapshot, recentLimit int, c
 			modeBadge,
 			style("2", "up "+formatDurationShort(now.Sub(s.StartedAt))),
 		)
+
+		v := s.Version
+		switch s.VersionState {
+		case "unknown":
+			v = "unknown (restart to refresh)"
+		case "mismatch":
+			v += " (mismatch: CLI " + version + ")"
+		}
+		fmt.Fprintf(out, "  version=%s  mode=%s  policy=%s", v, s.Mode, s.PolicyState)
+		if s.SavedMode != "" && s.SavedMode != s.Mode {
+			fmt.Fprintf(out, "  saved=%s", s.SavedMode)
+		}
+		fmt.Fprintln(out)
 
 		toolsPart := fmt.Sprintf("%d ok", s.ToolsAllowed)
 		if s.ToolsBlocked > 0 {
