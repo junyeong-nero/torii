@@ -21,6 +21,10 @@ Torii is a local security proxy for AI coding agents. It checks tool calls in su
 
 Torii is a single Go binary. It needs no local root CA, Docker, or separate Torii account. It is [not an OS sandbox](docs/architecture.md).
 
+### Live CLI Demo (`v0.1.3`)
+
+![Live CLI demo of Torii v0.1.3 redacting a secret before upstream LLM forwarding, blocking a prompt-injected tool call and stealth python3 subprocess egress, and logging a Hold & Ask approval.](assets/torii-demo.gif)
+
 ---
 
 ## Install & Quick Start
