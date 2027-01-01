@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -101,6 +102,10 @@ func runLog(args []string, out io.Writer) error {
 	clearLog := fs.Bool("clear", false, "truncate the audit log file")
 	filePath := fs.String("file", "", "audit log file path (default: ~/.config/torii/audit.jsonl)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printFlagHelp(out, fs, "torii log [flags]")
+			return nil
+		}
 		return fmt.Errorf("torii log: %w", err)
 	}
 
@@ -282,9 +287,11 @@ func runPolicy(args []string, out io.Writer) error {
 
 func runPolicyWithInput(args []string, in io.Reader, out io.Writer) error {
 	sub := "show"
+	explicitSub := false
 	rest := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		sub = args[0]
+		explicitSub = true
 		rest = args[1:]
 	}
 
@@ -302,7 +309,24 @@ func runPolicyWithInput(args []string, in io.Reader, out io.Writer) error {
 		fs.BoolVar(&learn.interactive, "interactive", false, "select and confirm hosts before saving")
 		fs.BoolVar(&learn.interactive, "i", false, "shorthand for --interactive")
 	}
+	if sub == "help" {
+		printFlagHelp(out, fs, "torii policy <show|init|check|path|mode|learn> [flags]")
+		return nil
+	}
 	if err := fs.Parse(rest); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			usageLine := "torii policy <show|init|check|path|mode|learn> [flags]"
+			if explicitSub {
+				switch sub {
+				case "mode":
+					usageLine = "torii policy mode [flags] [enforce|learn]"
+				default:
+					usageLine = "torii policy " + sub + " [flags]"
+				}
+			}
+			printFlagHelp(out, fs, usageLine)
+			return nil
+		}
 		return fmt.Errorf("torii policy %s: %w", sub, err)
 	}
 
@@ -561,6 +585,10 @@ func runAllow(args []string, out io.Writer) error {
 	filePath := fs.String("file", "", "policy.json path (default: ~/.config/torii/policy.json)")
 	local := fs.Bool("project", false, "scope to wrappers launched from this directory")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printFlagHelp(out, fs, "torii allow [--file <path>] [--project] <host> [<host2>...]")
+			return nil
+		}
 		return fmt.Errorf("torii allow: %w", err)
 	}
 	hosts := fs.Args()
@@ -609,6 +637,12 @@ func runAllow(args []string, out io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func printFlagHelp(out io.Writer, fs *flag.FlagSet, usageLine string) {
+	fmt.Fprintf(out, "Usage: %s\n\nFlags:\n", usageLine)
+	fs.SetOutput(out)
+	fs.PrintDefaults()
 }
 
 func flagPassed(fs *flag.FlagSet, name string) bool {

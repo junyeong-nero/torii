@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -42,6 +43,10 @@ func runStatus(args []string, out io.Writer) error {
 	recentLimit := fs.Int("recent", 5, "max recent events per session (0 = hide)")
 	sessionsDir := fs.String("sessions-dir", "", "override sessions directory (default: ~/.config/torii/sessions)")
 	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printFlagHelp(out, fs, "torii status [flags]")
+			return nil
+		}
 		return fmt.Errorf("torii status: %w", err)
 	}
 

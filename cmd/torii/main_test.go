@@ -309,3 +309,62 @@ func TestRunPolicyLearnAndMode(t *testing.T) {
 		t.Fatalf("unexpected updated policy.json: cfg=%+v loaded=%v err=%v", cfg, loaded, err)
 	}
 }
+
+func TestSubcommandHelp(t *testing.T) {
+	cases := []struct {
+		name string
+		run  func(*bytes.Buffer) error
+		want []string
+	}{
+		{
+			name: "allow -h",
+			run:  func(out *bytes.Buffer) error { return runAllow([]string{"-h"}, out) },
+			want: []string{"Usage: torii allow", "-project", "-file"},
+		},
+		{
+			name: "policy learn -h",
+			run:  func(out *bytes.Buffer) error { return runPolicy([]string{"learn", "-h"}, out) },
+			want: []string{"Usage: torii policy learn", "-project", "-classify", "-interactive", "-i", "-enforce", "-apply"},
+		},
+		{
+			name: "policy mode --help",
+			run:  func(out *bytes.Buffer) error { return runPolicy([]string{"mode", "--help"}, out) },
+			want: []string{"Usage: torii policy mode", "-file"},
+		},
+		{
+			name: "policy -h",
+			run:  func(out *bytes.Buffer) error { return runPolicy([]string{"-h"}, out) },
+			want: []string{"Usage: torii policy <show|init|check|path|mode|learn>", "-file"},
+		},
+		{
+			name: "policy help",
+			run:  func(out *bytes.Buffer) error { return runPolicy([]string{"help"}, out) },
+			want: []string{"Usage: torii policy <show|init|check|path|mode|learn>", "-file"},
+		},
+		{
+			name: "status -h",
+			run:  func(out *bytes.Buffer) error { return runStatus([]string{"-h"}, out) },
+			want: []string{"Usage: torii status", "-watch", "-w", "-agent", "-json"},
+		},
+		{
+			name: "log -h",
+			run:  func(out *bytes.Buffer) error { return runLog([]string{"-h"}, out) },
+			want: []string{"Usage: torii log", "-summary", "-action", "-rule", "-json"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := tc.run(&out); err != nil {
+				t.Fatalf("%s returned error: %v", tc.name, err)
+			}
+			got := out.String()
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("%s missing %q in output:\n%s", tc.name, w, got)
+				}
+			}
+		})
+	}
+}
