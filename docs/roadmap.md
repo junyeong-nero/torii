@@ -12,7 +12,7 @@ Real-world coding sessions exposed two complementary needs:
 - Routine work (`edit`, `git push`, `gh pr create`, package registries) must flow with near-zero false positives.
 - Ambiguous boundary crossings (a tainted session touching a never-seen-before host or tool target) are hard to judge purely by static rules without interrupting the user—especially in remote or unattended sessions.
 
-The proposed **three-tier gate** would add an optional judge between the existing rules and human review. v0.1.2 does not call a judge or accept a `judge` key in `policy.json`.
+The proposed **three-tier gate** would add an optional judge between the existing rules and human review. Current releases do not call a judge or accept a `judge` key in `policy.json`.
 
 ```text
 [LLM Tool Call / Outbound Egress]
