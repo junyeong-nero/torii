@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -185,11 +187,13 @@ func runServe(args []string) error {
 	lp.Logger = logger
 	lp.Verbose = *verbose
 	lp.Audit = auditLog
+	lp.AllowSessionOverride = true
 
 	ep := egress.NewConnectProxy(store, eng, broker, "default")
 	ep.Logger = logger
 	ep.Verbose = *verbose
 	ep.Audit = auditLog
+	ep.AllowSessionOverride = true
 
 	llmLn, err := net.Listen("tcp", *llmAddr)
 	if err != nil {
@@ -200,6 +204,7 @@ func runServe(args []string) error {
 		llmLn.Close()
 		return fmt.Errorf("listen egress proxy %s: %w", *egressAddr, err)
 	}
+	eng.SetSelfPorts(listenerPort(llmLn), listenerPort(egressLn))
 
 	reg := runtimeRegistration("serve", activePrompt, llmLn, egressLn, eng, auditLog)
 	tracker := status.NewTracker(reg)
@@ -332,7 +337,13 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	broker, activePrompt := selectBroker(headless, effectivePrompt, true)
 
 	var piQueue *approval.QueueBroker
+	var piAuthToken string
 	if kind == "pi" {
+		tok, err := randomHex(32)
+		if err != nil {
+			return fmt.Errorf("generate pi auth token: %w", err)
+		}
+		piAuthToken = tok
 		piQueue = approval.NewQueueBroker(broker)
 		if !headless && activePrompt != "deny" && activePrompt != "tty" {
 			broker = piQueue
@@ -347,6 +358,7 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	lp.Logger = runtimeLogger
 	lp.Verbose = verbose
 	lp.Audit = auditLog
+	lp.PiAuthToken = piAuthToken
 	if piQueue != nil {
 		lp.UIQueue = piQueue
 		lp.Notify = piQueue.Notify
@@ -371,6 +383,7 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 		return err
 	}
 	defer egressLn.Close()
+	eng.SetSelfPorts(listenerPort(llmLn), listenerPort(egressLn))
 
 	agentLabel := kind
 	if agentLabel == "wrap" || agentLabel == "" {
@@ -434,11 +447,12 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	case "pi":
 		// Inject a lightweight runtime extension (-e) instead of symlinking PI_CODING_AGENT_DIR
 		// so ~/.pi/agent/auth.json stays a real file and vault/auth extensions keep working cleanly.
-		extPath, err := writePiProxyExtension(llmBase)
+		extPath, err := writePiProxyExtension(llmBase, piAuthToken)
 		if err != nil {
 			return fmt.Errorf("prepare pi proxy extension: %w", err)
 		}
 		defer os.Remove(extPath)
+		eng.AddProtectedPath(extPath)
 		finalArgs = append([]string{"-e", extPath}, args...)
 	}
 
@@ -485,19 +499,44 @@ func codexOAuthLoggedIn() bool {
 	return err == nil && info.Size() > 0
 }
 
+func listenerPort(ln net.Listener) int {
+	if ln == nil {
+		return 0
+	}
+	if addr, ok := ln.Addr().(*net.TCPAddr); ok {
+		return addr.Port
+	}
+	return 0
+}
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
 // writePiProxyExtension writes a tiny ephemeral Pi extension that redirects built-in
 // providers through Torii's LLM proxy via pi.registerProvider() and bridges Pi's
 // native lifecycle hooks (context, tool_call, tool_result) to Torii's shared
 // SessionStore, Policy Engine, DLP, Approval Broker, and Audit Log. That way even
 // custom auth/vault extensions using raw TLS sockets get tool checks without
 // touching PI_CODING_AGENT_DIR, auth.json, or models.json.
-func writePiProxyExtension(llmBase string) (string, error) {
+func writePiProxyExtension(llmBase, authToken string) (string, error) {
 	f, err := os.CreateTemp("", "torii-pi-proxy-*.mjs")
 	if err != nil {
 		return "", err
 	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
 	script := fmt.Sprintf(`export default function (pi) {
   const base = %q;
+  const authToken = %q;
+  const authHeaders = { Authorization: "Bearer " + authToken };
   pi.registerProvider("anthropic", { baseUrl: base + "/anthropic" });
   pi.registerProvider("openai", { baseUrl: base + "/openai/v1" });
   pi.registerProvider("openai-codex", { baseUrl: base + "/codex" });
@@ -508,16 +547,21 @@ func writePiProxyExtension(llmBase string) (string, error) {
   const post = async (path, payload, signal) => {
     const res = await fetch(base + path, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        ...authHeaders,
+      },
       body: JSON.stringify(payload),
       signal,
     });
-    if (!res.ok) return null;
-    return await res.json();
+    if (!res.ok) return { ok: false, status: res.status };
+    const data = await res.json();
+    return { ok: true, data };
   };
 
   let pollAbort = null;
   let polling = false;
+  let contextSyncFailed = false;
 
   const formatApprovalPrompt = (ev) => {
     const lines = [];
@@ -582,6 +626,7 @@ func writePiProxyExtension(llmBase string) (string, error) {
       while (pollAbort && !pollAbort.signal.aborted) {
         try {
           const res = await fetch(base + "/_torii/pi/events", {
+            headers: authHeaders,
             signal: pollAbort.signal,
           });
           if (res.status === 204) continue;
@@ -618,11 +663,24 @@ func writePiProxyExtension(llmBase string) (string, error) {
 
   pi.on("context", async (event, ctx) => {
     try {
-      await post("/_torii/pi/context", { messages: event.messages || [] }, ctx?.signal);
-    } catch {}
+      const res = await post("/_torii/pi/context", { messages: event.messages || [] }, ctx?.signal);
+      if (!res || res.ok !== true) {
+        contextSyncFailed = true;
+        return;
+      }
+      contextSyncFailed = false;
+    } catch {
+      contextSyncFailed = true;
+    }
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    if (contextSyncFailed) {
+      return {
+        block: true,
+        reason: "[torii] context sync failed (fail-closed)",
+      };
+    }
     try {
       const res = await post(
         "/_torii/pi/tool_call",
@@ -633,13 +691,18 @@ func writePiProxyExtension(llmBase string) (string, error) {
         },
         ctx?.signal,
       );
-      if (res && res.allowed === false) {
+      if (!res || res.ok !== true || !res.data || res.data.allowed !== true) {
         return {
           block: true,
-          reason: res.reason || "[torii blocked tool_use]",
+          reason: (res && res.data && res.data.reason) || "[torii] policy check failed (fail-closed)",
         };
       }
-    } catch {}
+    } catch {
+      return {
+        block: true,
+        reason: "[torii] policy check failed (fail-closed)",
+      };
+    }
   });
 
   pi.on("tool_result", async (event, ctx) => {
@@ -654,13 +717,22 @@ func writePiProxyExtension(llmBase string) (string, error) {
         },
         ctx?.signal,
       );
-      if (res && res.modified && Array.isArray(res.content)) {
-        return { content: res.content };
+      if (!res || res.ok !== true || !res.data) {
+        return {
+          content: [{ type: "text", text: "[torii] tool_result check failed (fail-closed)" }],
+        };
       }
-    } catch {}
+      if (res.data.modified && Array.isArray(res.data.content)) {
+        return { content: res.data.content };
+      }
+    } catch {
+      return {
+        content: [{ type: "text", text: "[torii] tool_result check failed (fail-closed)" }],
+      };
+    }
   });
 }
-`, llmBase)
+`, llmBase, authToken)
 	if _, err := f.WriteString(script); err != nil {
 		f.Close()
 		os.Remove(f.Name())

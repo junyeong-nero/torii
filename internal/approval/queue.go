@@ -2,7 +2,8 @@ package approval
 
 import (
 	"context"
-	"fmt"
+	"crypto/rand"
+	"encoding/hex"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,7 +37,6 @@ type QueueBroker struct {
 
 	events        chan UIEvent
 	activePollers atomic.Int32
-	seq           atomic.Uint64
 
 	approveMu sync.Mutex
 	mu        sync.Mutex
@@ -145,7 +145,10 @@ func (q *QueueBroker) Approve(ctx context.Context, req Request) (Decision, error
 		secs = 1
 	}
 
-	id := fmt.Sprintf("appr-%d", q.seq.Add(1))
+	id, err := newApprovalID()
+	if err != nil {
+		return DecisionDeny, ErrUIError
+	}
 	ch := make(chan Decision, 1)
 
 	q.mu.Lock()
@@ -201,4 +204,12 @@ func (q *QueueBroker) Approve(ctx context.Context, req Request) (Decision, error
 	case <-waitCtx.Done():
 		return DecisionDeny, wrapContextErr(waitCtx.Err())
 	}
+}
+
+func newApprovalID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return "appr-" + hex.EncodeToString(b[:]), nil
 }

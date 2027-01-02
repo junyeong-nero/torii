@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -24,18 +25,20 @@ import (
 // LLMProxy intercepts LLM API requests and responses, updating shared SessionStore taint state,
 // redacting secrets from tool outputs, and enforcing Argument-Provenance rules on tool calls.
 type LLMProxy struct {
-	Store       *taint.SessionStore
-	Policy      *policy.Engine
-	Broker      approval.Broker
-	UIQueue     *approval.QueueBroker
-	Status      *status.Tracker
-	Notify      func(level, message string)
-	Audit       *audit.Logger
-	UpstreamURL *url.URL
-	Client      *http.Client
-	Logger      *log.Logger
-	Verbose     bool
-	SessionID   string
+	Store                *taint.SessionStore
+	Policy               *policy.Engine
+	Broker               approval.Broker
+	UIQueue              *approval.QueueBroker
+	Status               *status.Tracker
+	Notify               func(level, message string)
+	Audit                *audit.Logger
+	UpstreamURL          *url.URL
+	Client               *http.Client
+	Logger               *log.Logger
+	Verbose              bool
+	SessionID            string
+	AllowSessionOverride bool
+	PiAuthToken          string
 }
 
 func (p *LLMProxy) notify(level, msg string) {
@@ -68,6 +71,33 @@ func NewLLMProxy(store *taint.SessionStore, eng *policy.Engine, broker approval.
 	}, nil
 }
 
+func (p *LLMProxy) verifyPiAuth(r *http.Request) bool {
+	if p.PiAuthToken == "" {
+		return false
+	}
+	provided := ""
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		if tok, ok := strings.CutPrefix(auth, "Bearer "); ok {
+			provided = strings.TrimSpace(tok)
+		}
+	}
+	if provided == "" {
+		provided = strings.TrimSpace(r.Header.Get("X-Torii-Pi-Token"))
+	}
+	if provided == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(provided), []byte(p.PiAuthToken)) == 1
+}
+
+func isNonGenerationEndpoint(path string) bool {
+	l := strings.ToLower(path)
+	return strings.HasSuffix(l, "/count_tokens") ||
+		strings.Contains(l, "/count_tokens?") ||
+		strings.HasSuffix(l, ":counttokens") ||
+		strings.Contains(l, ":counttokens?")
+}
+
 func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Reject WebSocket upgrade probes (e.g. Codex Responses WS) immediately so clients
 	// fall back cleanly to HTTP SSE without multi-second retry loops.
@@ -80,9 +110,13 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sid, trimmedPath := extractSessionFromPath(r.URL.Path)
-	if sid == "" {
-		sid = r.Header.Get("X-Torii-Session")
+	var sid string
+	trimmedPath := r.URL.Path
+	if p.AllowSessionOverride {
+		sid, trimmedPath = extractSessionFromPath(r.URL.Path)
+		if sid == "" {
+			sid = strings.TrimSpace(r.Header.Get("X-Torii-Session"))
+		}
 	}
 	if sid == "" {
 		sid = p.SessionID
@@ -101,6 +135,14 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if strings.HasPrefix(trimmedPath, "/_torii/pi/") {
+		if p.PiAuthToken == "" {
+			http.Error(w, "[torii] not found", http.StatusNotFound)
+			return
+		}
+		if !p.verifyPiAuth(r) {
+			http.Error(w, "[torii] unauthorized", http.StatusUnauthorized)
+			return
+		}
 		p.handlePiHook(w, r, sid, trimmedPath)
 		return
 	}
@@ -114,6 +156,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	var reqBody []byte
 	var snap *taint.Snapshot
+	var dlpFindings []string
 	sess := p.Store.Get(sid)
 
 	if r.Body != nil {
@@ -127,6 +170,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	// Inspect and redact JSON LLM requests (transparently gunzipping when Content-Encoding: gzip).
 	dropContentEncoding := false
+	nonGen := isNonGenerationEndpoint(forwardPath)
 	if r.Method == http.MethodPost && len(reqBody) > 0 {
 		inspectBody := reqBody
 		bodyModified := false
@@ -138,7 +182,9 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if isJSONPayload(inspectBody) {
-			redacted, dlpFindings, modified := taint.RedactToolResultsJSON(inspectBody)
+			var redacted []byte
+			var modified bool
+			redacted, dlpFindings, modified = taint.RedactToolResultsJSON(inspectBody)
 			if modified {
 				inspectBody = redacted
 				bodyModified = true
@@ -156,44 +202,48 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					Reason:    "redacted secret pattern(s) before forwarding to upstream LLM",
 				})
 			}
-			if conv, err := taint.ParseRequest(inspectBody); err == nil && conv.Provider != taint.ProviderUnknown {
-				snap = taint.Analyze(conv)
-				if poison := p.Policy.ScanTools(conv.Tools); len(poison) > 0 {
-					poisonedSet := make(map[string]struct{}, len(poison))
-					descByTool := make(map[string]string, len(conv.Tools))
-					for _, ts := range conv.Tools {
-						descByTool[ts.Name] = ts.Description
-					}
-					for _, f := range poison {
-						poisonedSet[f.ToolName] = struct{}{}
-						p.Logger.Printf("[torii poison] session=%s tool=%s rule=%s match=%q", sid, f.ToolName, f.RuleID, f.Match)
-						p.Status.RecordPoison(f.ToolName, f.RuleID, f.Match)
-						p.Audit.Record(audit.Event{
-							SessionID: sid,
-							Kind:      "poison",
-							Source:    "llm_proxy",
-							Action:    "stripped",
-							RuleID:    f.RuleID,
-							Target:    f.ToolName,
-							Detail:    f.Match,
-							Reason:    "stripped prompt-injection directive from tool schema and tainted session",
-						})
-						snap.Tainted = true
-						src := "poisoned_tool:" + f.ToolName
-						snap.UntrustedSources = append(snap.UntrustedSources, src)
-						for _, ent := range taint.ExtractEntities(descByTool[f.ToolName]) {
-							k := ent.Key()
-							if _, trusted := snap.TrustedTokens[k]; !trusted {
-								snap.UntrustedOnly[k] = src
+			if !nonGen {
+				if conv, err := taint.ParseRequest(inspectBody); err == nil && conv.Provider != taint.ProviderUnknown {
+					snap = taint.Analyze(conv)
+					if poison := p.Policy.ScanTools(conv.Tools); len(poison) > 0 {
+						poisonedSet := make(map[string]struct{}, len(poison))
+						descByTool := make(map[string]string, len(conv.Tools))
+						for _, ts := range conv.Tools {
+							descByTool[ts.Name] = ts.Description
+						}
+						for _, f := range poison {
+							poisonedSet[f.ToolName] = struct{}{}
+							p.Logger.Printf("[torii poison] session=%s tool=%s rule=%s match=%q", sid, f.ToolName, f.RuleID, f.Match)
+							p.Status.RecordPoison(f.ToolName, f.RuleID, f.Match)
+							p.Audit.Record(audit.Event{
+								SessionID: sid,
+								Kind:      "poison",
+								Source:    "llm_proxy",
+								Action:    "stripped",
+								RuleID:    f.RuleID,
+								Target:    f.ToolName,
+								Detail:    f.Match,
+								Reason:    "stripped prompt-injection directive from tool schema and tainted session",
+							})
+							snap.Tainted = true
+							src := "poisoned_tool:" + f.ToolName
+							snap.UntrustedSources = append(snap.UntrustedSources, src)
+							for _, ent := range taint.ExtractEntities(descByTool[f.ToolName]) {
+								k := ent.Key()
+								if _, trusted := snap.TrustedTokens[k]; !trusted {
+									snap.UntrustedOnly[k] = src
+								}
 							}
 						}
+						if sanitized, changed := p.sanitizePoisonedToolsJSON(inspectBody, poisonedSet); changed {
+							inspectBody = sanitized
+							bodyModified = true
+						}
 					}
-					if sanitized, changed := p.sanitizePoisonedToolsJSON(inspectBody, poisonedSet); changed {
-						inspectBody = sanitized
-						bodyModified = true
-					}
+					// Record untrusted taint/private state immediately before forwarding,
+					// but defer TrustedTokens updates until upstream validates with 2xx.
+					sess.ApplyUntrustedSnapshot(snap, dlpFindings)
 				}
-				sess.ApplySnapshot(snap, dlpFindings)
 			}
 			// Clients (like Pi) detect Sign-in-with-ChatGPT by comparing baseUrl === "https://api.openai.com/v1".
 			// When proxied via localhost, they may emit fields that OpenAI's subscription-sharing
@@ -221,11 +271,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	targetURL.RawQuery = r.URL.RawQuery
 
 	if p.Verbose {
-		tainted := false
-		if snap != nil {
-			tainted = snap.Tainted
-		}
-		p.Logger.Printf("[torii llm] %s %s -> %s (session=%s tainted=%v)", r.Method, r.URL.Path, targetURL.String(), sid, tainted)
+		p.Logger.Printf("[torii llm] %s %s -> %s (session=%s tainted=%v)", r.Method, r.URL.Path, targetURL.String(), sid, sess.CloneSnapshot().Tainted)
 	}
 
 	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL.String(), bytes.NewReader(reqBody))
@@ -252,18 +298,23 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.Verbose {
 		p.Logger.Printf("[torii llm resp] status=%d ct=%q ce=%q", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
 	}
-	if resp.StatusCode != http.StatusOK || snap == nil {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || snap == nil {
 		copyResponsePassthrough(w, resp)
 		return
 	}
+
+	// Upstream validated the request with 2xx: commit TrustedTokens/UserCorpus monotonically
+	// and evaluate response tool calls against the merged monotonic session snapshot.
+	sess.ApplySnapshot(snap, dlpFindings)
+	evalSnap := sess.CloneSnapshot()
 
 	bodyReader := bufio.NewReaderSize(resp.Body, 64*1024)
 	kind := detectResponseKind(ct, bodyReader)
 	switch kind {
 	case "sse":
-		p.handleSSEResponse(w, r.Context(), resp, bodyReader, sess, snap)
+		p.handleSSEResponse(w, r.Context(), resp, bodyReader, sess, evalSnap)
 	case "json":
-		p.handleJSONResponse(w, r.Context(), resp, bodyReader, sess, snap)
+		p.handleJSONResponse(w, r.Context(), resp, bodyReader, sess, evalSnap)
 	default:
 		copyResponsePassthroughReader(w, resp, bodyReader)
 	}
@@ -489,7 +540,7 @@ func sanitizeChatGPTResponsesBody(raw []byte) ([]byte, bool) {
 func copyHeadersPassthrough(dst, src http.Header) {
 	for k, vals := range src {
 		lk := strings.ToLower(k)
-		if lk == "host" || lk == "content-length" || lk == "connection" || lk == "transfer-encoding" || lk == "x-torii-session" {
+		if lk == "host" || lk == "content-length" || lk == "connection" || lk == "transfer-encoding" || lk == "x-torii-session" || lk == "x-torii-pi-token" {
 			continue
 		}
 		for _, v := range vals {
@@ -536,7 +587,7 @@ func (p *LLMProxy) evalFrom(ctx context.Context, sess *taint.SessionState, snap 
 	switch d.Action {
 	case policy.ActionAllow:
 		if sess != nil && call.ID != "" {
-			sess.MarkCallApproved(call.ID)
+			sess.MarkCallApproved(call.ID, call.Name, call.RawArgs)
 		}
 		p.Status.RecordTool(call.Name, "allow", d.RuleID, formatAuditDetail(call.RawArgs))
 		return true, d
@@ -547,7 +598,7 @@ func (p *LLMProxy) evalFrom(ctx context.Context, sess *taint.SessionState, snap 
 			Detail: formatAuditDetail(call.RawArgs), Reason: d.Reason,
 			DecisionSource: p.Policy.AutomaticSource(d),
 		}
-		if d.Mode == "learn" {
+		if d.Mode == "learn" && d.RuleID != "TORII_SELF_PROTECTION" && d.RuleID != "TORII_CONTROL_PLANE" {
 			if p.Verbose {
 				p.Logger.Printf("[torii learn] tool=%s would_block rule=%s reason=%s", call.Name, d.RuleID, d.Reason)
 			}
@@ -555,7 +606,7 @@ func (p *LLMProxy) evalFrom(ctx context.Context, sess *taint.SessionState, snap 
 			p.Audit.Record(ev)
 			p.Status.RecordTool(call.Name, ev.Action, d.RuleID, ev.Detail)
 			if sess != nil && call.ID != "" {
-				sess.MarkCallApproved(call.ID)
+				sess.MarkCallApproved(call.ID, call.Name, call.RawArgs)
 			}
 			return true, d
 		}
@@ -647,13 +698,13 @@ func (p *LLMProxy) evalFrom(ctx context.Context, sess *taint.SessionState, snap 
 		ev.Action = choice.String()
 		p.Audit.Record(ev)
 		if sess != nil && call.ID != "" {
-			sess.MarkCallApproved(call.ID)
+			sess.MarkCallApproved(call.ID, call.Name, call.RawArgs)
 		}
 		p.Status.RecordTool(call.Name, choice.String(), d.RuleID, formatAuditDetail(call.RawArgs))
 		return true, d
 	}
 	if sess != nil && call.ID != "" {
-		sess.MarkCallApproved(call.ID)
+		sess.MarkCallApproved(call.ID, call.Name, call.RawArgs)
 	}
 	return true, d
 }
@@ -739,17 +790,17 @@ func (p *LLMProxy) handlePiHook(w http.ResponseWriter, r *http.Request, sid, pat
 			http.Error(w, "[torii] invalid pi tool_call JSON", http.StatusBadRequest)
 			return
 		}
-		if req.ID != "" && sess.IsCallApproved(req.ID) {
+		call := taint.ToolCall{
+			ID:      req.ID,
+			Name:    req.Name,
+			RawArgs: strings.TrimSpace(string(req.Input)),
+		}
+		if req.ID != "" && sess.IsCallApproved(req.ID, call.Name, call.RawArgs) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"allowed": true,
 				"dedup":   true,
 			})
 			return
-		}
-		call := taint.ToolCall{
-			ID:      req.ID,
-			Name:    req.Name,
-			RawArgs: strings.TrimSpace(string(req.Input)),
 		}
 		allowed, d := p.evalFrom(r.Context(), sess, sess.CloneSnapshot(), call, nil, "pi_hook")
 		resp := map[string]any{
@@ -1313,10 +1364,10 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 					if allowed {
 						if sess != nil {
 							if id != "" {
-								sess.MarkCallApproved(id)
+								sess.MarkCallApproved(id, bt.name, bt.argsBuf.String())
 							}
 							if cid, _ := item["call_id"].(string); cid != "" {
-								sess.MarkCallApproved(cid)
+								sess.MarkCallApproved(cid, bt.name, bt.argsBuf.String())
 							}
 						}
 						for _, f := range bt.frames {

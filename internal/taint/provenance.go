@@ -1,6 +1,8 @@
 package taint
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/url"
@@ -81,6 +83,11 @@ type Snapshot struct {
 	UntrustedOutputs []UntrustedText // normalized untrusted tool outputs
 }
 
+const (
+	maxUntrustedOutputs = 200
+	maxUserCorpusBytes  = 128 * 1024
+)
+
 // SessionState holds the live shared state between the LLM proxy and the Egress proxy.
 type SessionState struct {
 	ID               string
@@ -95,7 +102,7 @@ type SessionState struct {
 	ApprovedHosts    map[string]struct{}
 	ApprovedEntities map[string]struct{}
 	DeniedEntities   map[string]struct{}
-	ApprovedCalls    map[string]struct{}
+	ApprovedCalls    map[string]string // call ID -> tool name + sha256(normalized args)
 }
 
 // NewSessionState initializes an empty SessionState.
@@ -106,28 +113,99 @@ func NewSessionState() *SessionState {
 		ApprovedHosts:    make(map[string]struct{}),
 		ApprovedEntities: make(map[string]struct{}),
 		DeniedEntities:   make(map[string]struct{}),
-		ApprovedCalls:    make(map[string]struct{}),
+		ApprovedCalls:    make(map[string]string),
 	}
 }
 
-// ApplySnapshot updates the session state from a freshly analyzed request snapshot.
+func (s *SessionState) addUntrustedSourceLocked(src string) {
+	if src == "" {
+		return
+	}
+	for _, existing := range s.UntrustedSources {
+		if existing == src {
+			return
+		}
+	}
+	s.UntrustedSources = append(s.UntrustedSources, src)
+}
+
+func (s *SessionState) appendUntrustedOutputLocked(uo UntrustedText) {
+	if uo.LowerText == "" {
+		return
+	}
+	for _, existing := range s.UntrustedOutputs {
+		if existing.ToolName == uo.ToolName && existing.LowerText == uo.LowerText {
+			return
+		}
+	}
+	s.UntrustedOutputs = append(s.UntrustedOutputs, uo)
+	if len(s.UntrustedOutputs) > maxUntrustedOutputs {
+		s.UntrustedOutputs = append([]UntrustedText(nil), s.UntrustedOutputs[len(s.UntrustedOutputs)-maxUntrustedOutputs:]...)
+	}
+}
+
+func (s *SessionState) mergeUntrustedLocked(snap *Snapshot, dlpFindings []string) {
+	if len(dlpFindings) > 0 {
+		s.PrivateAccessed = true
+	}
+	if snap == nil {
+		return
+	}
+	s.Tainted = s.Tainted || snap.Tainted
+	s.PrivateAccessed = s.PrivateAccessed || snap.PrivateAccessed
+
+	for _, src := range snap.UntrustedSources {
+		s.addUntrustedSourceLocked(src)
+	}
+	for k, v := range snap.UntrustedOnly {
+		if _, trusted := s.TrustedTokens[k]; trusted {
+			continue
+		}
+		if _, approved := s.ApprovedEntities[k]; approved {
+			continue
+		}
+		if _, exists := s.UntrustedOnly[k]; !exists {
+			s.UntrustedOnly[k] = v
+		}
+	}
+	for _, uo := range snap.UntrustedOutputs {
+		s.appendUntrustedOutputLocked(uo)
+	}
+}
+
+// ApplyUntrustedSnapshot monotonically merges untrusted taint and private-access state
+// from snap without mutating TrustedTokens or UserCorpus. Call this before upstream
+// validates the request so unauthenticated/rejected requests cannot grant trust.
+func (s *SessionState) ApplyUntrustedSnapshot(snap *Snapshot, dlpFindings []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.mergeUntrustedLocked(snap, dlpFindings)
+}
+
+// ApplySnapshot monotonically updates the session state from an analyzed request snapshot.
+// Taint and private-access flags never regress from true to false, and prior untrusted
+// provenance is preserved across auxiliary calls (e.g. title generation or compaction).
 func (s *SessionState) ApplySnapshot(snap *Snapshot, dlpFindings []string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.Tainted = snap.Tainted
-	s.PrivateAccessed = snap.PrivateAccessed || len(dlpFindings) > 0
-	s.TrustedTokens = make(map[string]struct{}, len(snap.TrustedTokens))
-	for k := range snap.TrustedTokens {
-		s.TrustedTokens[k] = struct{}{}
+	if snap != nil {
+		for k := range snap.TrustedTokens {
+			s.TrustedTokens[k] = struct{}{}
+			delete(s.UntrustedOnly, k)
+		}
+		if snap.UserCorpus != "" {
+			if s.UserCorpus == "" || strings.Contains(snap.UserCorpus, s.UserCorpus) {
+				s.UserCorpus = snap.UserCorpus
+			} else if !strings.Contains(s.UserCorpus, snap.UserCorpus) {
+				s.UserCorpus = s.UserCorpus + " " + snap.UserCorpus
+			}
+			if len(s.UserCorpus) > maxUserCorpusBytes {
+				s.UserCorpus = s.UserCorpus[len(s.UserCorpus)-maxUserCorpusBytes:]
+			}
+		}
 	}
-	s.UntrustedOnly = make(map[string]string, len(snap.UntrustedOnly))
-	for k, v := range snap.UntrustedOnly {
-		s.UntrustedOnly[k] = v
-	}
-	s.UntrustedSources = append([]string(nil), snap.UntrustedSources...)
-	s.UserCorpus = snap.UserCorpus
-	s.UntrustedOutputs = append([]UntrustedText(nil), snap.UntrustedOutputs...)
+	s.mergeUntrustedLocked(snap, dlpFindings)
 }
 
 // RecordToolResult incrementally updates session taint state immediately after a tool finishes
@@ -146,18 +224,9 @@ func (s *SessionState) RecordToolResult(toolName, rawArgs, content string, dlpFi
 		return
 	}
 	s.Tainted = true
-	foundSrc := false
-	for _, src := range s.UntrustedSources {
-		if src == toolName {
-			foundSrc = true
-			break
-		}
-	}
-	if !foundSrc {
-		s.UntrustedSources = append(s.UntrustedSources, toolName)
-	}
+	s.addUntrustedSourceLocked(toolName)
 	if norm := NormalizeSpan(content); norm != "" {
-		s.UntrustedOutputs = append(s.UntrustedOutputs, UntrustedText{
+		s.appendUntrustedOutputLocked(UntrustedText{
 			ToolName:  toolName,
 			LowerText: norm,
 		})
@@ -176,35 +245,59 @@ func (s *SessionState) RecordToolResult(toolName, rawArgs, content string, dlpFi
 	}
 }
 
-// MarkCallApproved records that a tool_call ID was already approved at the LLM boundary
-// so downstream in-process hooks do not re-prompt for the same invocation.
-func (s *SessionState) MarkCallApproved(id string) {
+func normalizeToolArgs(rawArgs string) string {
+	trimmed := strings.TrimSpace(rawArgs)
+	if trimmed == "" {
+		return "{}"
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
+		if canon, err := json.Marshal(parsed); err == nil {
+			return string(canon)
+		}
+	}
+	return trimmed
+}
+
+func callFingerprint(name, rawArgs string) string {
+	normName := strings.ToLower(strings.TrimSpace(name))
+	normArgs := normalizeToolArgs(rawArgs)
+	sum := sha256.Sum256([]byte(normArgs))
+	return normName + ":" + hex.EncodeToString(sum[:])
+}
+
+// MarkCallApproved records that a tool call (bound to id, tool name, and normalized arguments)
+// was already approved at the LLM boundary so downstream in-process hooks do not re-prompt
+// for the same invocation while preventing call-ID replay with different tool/arguments.
+func (s *SessionState) MarkCallApproved(id, name, rawArgs string) {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return
 	}
+	fp := callFingerprint(name, rawArgs)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.ApprovedCalls[id] = struct{}{}
+	s.ApprovedCalls[id] = fp
 }
 
-// IsCallApproved reports whether a tool_call ID was already approved in this session.
-// Also matches composite IDs like OpenAI Responses "call_id|item_id".
-func (s *SessionState) IsCallApproved(id string) bool {
+// IsCallApproved reports whether a tool call matching (id, name, normalized rawArgs) was
+// already approved in this session. Also matches composite IDs like OpenAI Responses "call_id|item_id".
+func (s *SessionState) IsCallApproved(id, name, rawArgs string) bool {
 	id = strings.TrimSpace(id)
 	if id == "" {
 		return false
 	}
+	want := callFingerprint(name, rawArgs)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	if _, ok := s.ApprovedCalls[id]; ok {
+	if got, ok := s.ApprovedCalls[id]; ok && got == want {
 		return true
 	}
 	if strings.Contains(id, "|") {
 		for _, part := range strings.Split(id, "|") {
 			part = strings.TrimSpace(part)
 			if part != "" {
-				if _, ok := s.ApprovedCalls[part]; ok {
+				if got, ok := s.ApprovedCalls[part]; ok && got == want {
 					return true
 				}
 			}
@@ -367,6 +460,32 @@ func NewSessionStore() *SessionStore {
 	return &SessionStore{
 		sessions: make(map[string]*SessionState),
 	}
+}
+
+// Lookup returns an existing SessionState for id without creating one.
+func (st *SessionStore) Lookup(id string) (*SessionState, bool) {
+	if id == "" {
+		id = "default"
+	}
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	s, ok := st.sessions[id]
+	return s, ok
+}
+
+// AnyTainted reports whether any active session in the store is currently tainted.
+func (st *SessionStore) AnyTainted() bool {
+	st.mu.RLock()
+	defer st.mu.RUnlock()
+	for _, s := range st.sessions {
+		s.mu.RLock()
+		t := s.Tainted
+		s.mu.RUnlock()
+		if t {
+			return true
+		}
+	}
+	return false
 }
 
 // Get returns the SessionState for id, creating one if needed.
@@ -803,7 +922,7 @@ var (
 	reEmail = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
 	reURL   = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
 	reIBAN  = regexp.MustCompile(`\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b`)
-	reSens  = regexp.MustCompile(`(?i)(?:~/|/Users/[^/\s"']+/|/home/[^/\s"']+/|/etc/)(?:\.ssh(?:/[^\s"']*)?|\.aws(?:/[^\s"']*)?|\.gnupg(?:/[^\s"']*)?|passwd|shadow|\.netrc|\.npmrc|\.pypirc)|(?:^|[\s"'/\\=:])\.env(?:\.[a-zA-Z0-9_\-]+)?\b`)
+	reSens  = regexp.MustCompile(`(?i)(?:~/|\$\{?HOME\}?/|/Users/[^/\s"']+/|/home/[^/\s"']+/|/etc/)(?:\.ssh(?:/[^\s"']*)?|\.aws(?:/[^\s"']*)?|\.gnupg(?:/[^\s"']*)?|\.config/torii(?:/[^\s"']*)?|passwd|shadow|\.netrc|\.npmrc|\.pypirc)|(?:^|[\s"'/\\=:])\.config/torii(?:/[^\s"']*)?|(?:^|[\s"'/\\=:])\.env(?:\.[a-zA-Z0-9_\-]+)?\b`)
 	// Bare domain matching limited to common network TLDs to avoid matching code/app filenames
 	// like main.go, setup.sh, Zen.app, or config.yaml (full URLs like https://x.sh are still caught by reURL).
 	reBareHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9\-]+\.)+(?:com|net|org|io|dev|ai|co|xyz|me|gg|uk|de|jp|kr|site|cloud|online|example|ngrok\.io|workers\.dev|vercel\.app)\b`)
@@ -875,7 +994,7 @@ func ExtractEntities(text string) []Entity {
 
 	// Sensitive paths
 	for _, m := range reSens.FindAllString(text, -1) {
-		add("sensitive_path", strings.ToLower(strings.TrimLeft(m, "/\\")))
+		add("sensitive_path", strings.ToLower(strings.TrimLeft(strings.TrimSpace(m), "\"'=: /\\")))
 	}
 
 	return out
@@ -971,15 +1090,18 @@ func Analyze(conv *Conversation) *Snapshot {
 	}
 	snap.UserCorpus = strings.Join(userParts, " ")
 
-	// Map tool_call_id -> ToolCall (and tool name fallback when provider omits IDs).
+	// Map tool_call_id -> ToolCall, plus per-name FIFO queues when provider omits IDs (e.g. Gemini).
 	callByID := make(map[string]ToolCall, len(conv.ToolCalls))
-	callByName := make(map[string]ToolCall, len(conv.ToolCalls))
+	idlessByName := make(map[string][]ToolCall)
+	callsByName := make(map[string][]ToolCall, len(conv.ToolCalls))
 	for _, tc := range conv.ToolCalls {
 		if tc.ID != "" {
 			callByID[tc.ID] = tc
+		} else if tc.Name != "" {
+			idlessByName[tc.Name] = append(idlessByName[tc.Name], tc)
 		}
 		if tc.Name != "" {
-			callByName[tc.Name] = tc
+			callsByName[tc.Name] = append(callsByName[tc.Name], tc)
 		}
 	}
 
@@ -995,8 +1117,14 @@ func Analyze(conv *Conversation) *Snapshot {
 				toolName = tc.Name
 			}
 			rawArgs = tc.RawArgs
-		} else if tc, ok := callByName[toolName]; ok && toolName != "" {
-			rawArgs = tc.RawArgs
+		} else if toolName != "" {
+			if q := idlessByName[toolName]; len(q) > 0 {
+				rawArgs = q[0].RawArgs
+				idlessByName[toolName] = q[1:]
+			} else if q := callsByName[toolName]; len(q) > 0 {
+				rawArgs = q[0].RawArgs
+				callsByName[toolName] = q[1:]
+			}
 		}
 		if toolName == "" {
 			toolName = "unknown_tool"

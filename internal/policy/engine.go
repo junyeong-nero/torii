@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -46,6 +48,8 @@ type Engine struct {
 	LearnMode           bool
 	UpstreamHosts       map[string]struct{}
 	policyPath          string
+	protectedPaths      []string
+	selfPorts           map[int]struct{}
 	runtime             runtimePolicy
 	allowHosts          []string
 	denyHosts           []string
@@ -140,6 +144,77 @@ func (e *Engine) SetPolicyPath(path string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.policyPath = strings.TrimSpace(path)
+	e.addProtectedPathLocked(e.policyPath)
+}
+
+// AddProtectedPath registers an active Torii state file or directory (policy.json,
+// audit.jsonl, sessions dir, ephemeral Pi extension) that wrapped agents may never
+// read or modify via tool calls.
+func (e *Engine) AddProtectedPath(path string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.addProtectedPathLocked(path)
+}
+
+func (e *Engine) addProtectedPathLocked(path string) {
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return
+	}
+	expanded := expandHome(p)
+	cleaned := filepath.Clean(expanded)
+	if cleaned == "" || cleaned == "/" || cleaned == "." {
+		return
+	}
+	addNeedle := func(s string) {
+		n := strings.ToLower(strings.TrimSpace(filepath.ToSlash(s)))
+		if n == "" || n == "/" || n == "." {
+			return
+		}
+		for _, existing := range e.protectedPaths {
+			if existing == n {
+				return
+			}
+		}
+		e.protectedPaths = append(e.protectedPaths, n)
+	}
+	addNeedle(cleaned)
+	if resolved, err := filepath.EvalSymlinks(cleaned); err == nil && resolved != "" {
+		addNeedle(resolved)
+	} else if dirResolved, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil && dirResolved != "" {
+		addNeedle(filepath.Join(dirResolved, filepath.Base(cleaned)))
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		cleanHome := filepath.Clean(home)
+		prefix := cleanHome + string(filepath.Separator)
+		if strings.HasPrefix(cleaned, prefix) {
+			rel := strings.TrimPrefix(cleaned, prefix)
+			addNeedle("~/" + rel)
+			addNeedle("$home/" + rel)
+			addNeedle("${home}/" + rel)
+		}
+	}
+}
+
+// SetSelfPorts registers Torii's own local listener ports (LLM proxy and egress proxy)
+// so wrapped children cannot reach Torii's control plane via egress or tool calls.
+func (e *Engine) SetSelfPorts(ports ...int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.selfPorts = make(map[int]struct{}, len(ports))
+	for _, p := range ports {
+		if p > 0 && p <= 65535 {
+			e.selfPorts[p] = struct{}{}
+		}
+	}
+}
+
+func (e *Engine) isSelfPort(port int) bool {
+	if len(e.selfPorts) == 0 || port <= 0 {
+		return false
+	}
+	_, ok := e.selfPorts[port]
+	return ok
 }
 
 // AddAllowHost adds a host or wildcard pattern to the live in-memory allow_hosts list.
@@ -477,6 +552,9 @@ func (e *Engine) modeLocked() string {
 
 // AutomaticSource distinguishes a headless prompt from an unconditional policy denial.
 func (e *Engine) AutomaticSource(d Decision) string {
+	if d.RuleID == "TORII_SELF_PROTECTION" || d.RuleID == "TORII_CONTROL_PLANE" {
+		return "policy"
+	}
 	if d.Mode == "learn" {
 		return "learn"
 	}
@@ -484,6 +562,88 @@ func (e *Engine) AutomaticSource(d Decision) string {
 		return "headless"
 	}
 	return "policy"
+}
+
+var (
+	reToriiStatePath  = regexp.MustCompile(`(?i)(?:^|[\s"'/\\=:])\.config[/\\]torii(?:[/\\][^\s"']*)?(?:$|[\s"'/\\,:;})])`)
+	reLoopbackPort    = regexp.MustCompile(`(?i)(?:^|[\s"'/@(\[])(?:localhost|127(?:\.\d{1,3}){1,3}|\[?::1\]?|\[?::ffff:127(?:\.\d{1,3}){1,3}\]?|0\.0\.0\.0|\[?::\]?):(\d{1,5})\b`)
+	reGuardedSelfPort = regexp.MustCompile(`(?i)(?:\bconst[ \t]+\w+[ \t]*=[ \t]*(\d{1,5})[ \t]*;|\bif[ \t]*\([ \t]*\w+[ \t]*===[ \t]*(\d{1,5})[ \t]*\)[ \t]*\{?)[ \t]*fetch\(\s*\x60https?://(?:127\.0\.0\.1|localhost):\$\{[A-Za-z_]\w*\}`)
+	reToriiControlURL = regexp.MustCompile(`(?i)https?://[^\s"'\x60<>\]\)]*/_torii/(?:pi(?:/|$|\?)|status(?:$|\?|/|\b))`)
+	reToriiControlRef = regexp.MustCompile(`(?i)/_torii/(?:pi(?:/|\b)|status\b)`)
+)
+
+func (e *Engine) matchesProtectedPath(rawArgs, evalArgs string) (string, bool) {
+	candidates := []string{evalArgs}
+	if rawArgs != evalArgs {
+		candidates = append(candidates, rawArgs)
+	}
+	for _, s := range candidates {
+		if s == "" {
+			continue
+		}
+		norm := strings.ReplaceAll(strings.ReplaceAll(s, `\/`, `/`), `\`, `/`)
+		if m := reToriiStatePath.FindString(norm); m != "" {
+			return strings.Trim(m, " \t\r\n\"'=:;,})"), true
+		}
+		lower := strings.ToLower(norm)
+		for _, needle := range e.protectedPaths {
+			if strings.Contains(lower, needle) {
+				return needle, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (e *Engine) targetsControlPlane(evalArgs string, isNetTool bool) (string, bool) {
+	if evalArgs == "" {
+		return "", false
+	}
+	if len(e.selfPorts) > 0 {
+		for _, m := range reLoopbackPort.FindAllStringSubmatch(evalArgs, -1) {
+			if port, err := strconv.Atoi(m[1]); err == nil && e.isSelfPort(port) {
+				return m[0], true
+			}
+		}
+		for _, m := range reGuardedSelfPort.FindAllStringSubmatch(evalArgs, -1) {
+			portStr := m[1]
+			if portStr == "" {
+				portStr = m[2]
+			}
+			if port, err := strconv.Atoi(portStr); err == nil && e.isSelfPort(port) {
+				return fmt.Sprintf("loopback:%d", port), true
+			}
+		}
+	}
+	if m := reToriiControlURL.FindString(evalArgs); m != "" {
+		return m, true
+	}
+	if isNetTool {
+		if m := reToriiControlRef.FindString(evalArgs); m != "" {
+			return m, true
+		}
+	}
+	return "", false
+}
+
+func extractPort(hostPort string) (int, bool) {
+	_, portStr, err := net.SplitHostPort(strings.TrimSpace(hostPort))
+	if err != nil {
+		return 0, false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, false
+	}
+	return port, true
+}
+
+func isUnspecifiedHost(host string) bool {
+	h := taint.NormalizeHost(host)
+	if ip := net.ParseIP(h); ip != nil && ip.IsUnspecified() {
+		return true
+	}
+	return false
 }
 
 // EvalToolCall captures the rule and its mode under the same lock.
@@ -496,7 +656,8 @@ func (e *Engine) EvalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 }
 
 func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decision {
-	// 0. Policy-level hard denies apply even on clean sessions and override allow lists.
+	// 0. Policy-level hard denies & Torii self-protection apply unconditionally
+	// (even on clean sessions, regardless of allow_tools, local edit tools, or disabled_rules).
 	if e.isToolDenied(call.Name) {
 		return Decision{
 			Action: ActionBlock,
@@ -508,6 +669,21 @@ func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	evalArgs := call.RawArgs
 	if shellCall {
 		evalArgs = normalizeShellArgs(call.RawArgs)
+	}
+	if matchedPath, hit := e.matchesProtectedPath(call.RawArgs, evalArgs); hit {
+		return Decision{
+			Action: ActionBlock,
+			RuleID: "TORII_SELF_PROTECTION",
+			Reason: fmt.Sprintf("tool %q attempted to access protected Torii state path %q", call.Name, matchedPath),
+			Entity: "sensitive_path:" + matchedPath,
+		}
+	}
+	if target, hit := e.targetsControlPlane(evalArgs, shellCall || e.isExternalSink(call.Name)); hit {
+		return Decision{
+			Action: ActionBlock,
+			RuleID: "TORII_CONTROL_PLANE",
+			Reason: fmt.Sprintf("tool %q attempted to reach Torii control plane %q", call.Name, target),
+		}
 	}
 	entities := taint.ExtractEntities(evalArgs)
 	shellTargets := entities
@@ -835,9 +1011,20 @@ func (e *Engine) evalEgress(sess *taint.SessionState, hostPort string) Decision 
 		return Decision{Action: ActionBlock, RuleID: "EGRESS_INVALID_HOST", Reason: "empty host"}
 	}
 
-	// Always allow loopback and configured LLM upstream APIs.
-	if isLoopbackHost(host) {
-		return Decision{Action: ActionAllow, RuleID: "EGRESS_LOOPBACK"}
+	// Block loopback/unspecified connections targeting Torii's own listener ports;
+	// allow all other loopback destinations and configured LLM upstream APIs.
+	if isLoopbackHost(host) || isUnspecifiedHost(host) {
+		if port, ok := extractPort(hostPort); ok && e.isSelfPort(port) {
+			return Decision{
+				Action: ActionBlock,
+				RuleID: "TORII_CONTROL_PLANE",
+				Reason: fmt.Sprintf("outbound connection to Torii's own listener %q is blocked", hostPort),
+				Entity: "host:" + host,
+			}
+		}
+		if isLoopbackHost(host) {
+			return Decision{Action: ActionAllow, RuleID: "EGRESS_LOOPBACK"}
+		}
 	}
 	if _, ok := e.UpstreamHosts[host]; ok {
 		return Decision{Action: ActionAllow, RuleID: "EGRESS_LLM_UPSTREAM"}

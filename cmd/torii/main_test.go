@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,11 +21,20 @@ import (
 )
 
 func TestWritePiProxyExtension(t *testing.T) {
-	path, err := writePiProxyExtension("http://127.0.0.1:9999")
+	const tok = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	path, err := writePiProxyExtension("http://127.0.0.1:9999", tok)
 	if err != nil {
 		t.Fatalf("writePiProxyExtension: %v", err)
 	}
 	defer os.Remove(path)
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat extension: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected 0600 permissions on Pi extension, got %o", perm)
+	}
 
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -31,6 +43,8 @@ func TestWritePiProxyExtension(t *testing.T) {
 	script := string(raw)
 	for _, want := range []string{
 		`"http://127.0.0.1:9999"`,
+		tok,
+		`Authorization: "Bearer " + authToken`,
 		`registerProvider("anthropic"`,
 		`registerProvider("openai"`,
 		`registerProvider("openrouter"`,
@@ -43,10 +57,146 @@ func TestWritePiProxyExtension(t *testing.T) {
 		`ctx.ui.select`,
 		`ctx.ui.notify`,
 		`blockedKind: "permission"`,
+		`contextSyncFailed`,
+		`[torii] policy check failed (fail-closed)`,
+		`[torii] tool_result check failed (fail-closed)`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("expected %q in generated extension:\n%s", want, script)
 		}
+	}
+}
+
+func TestPiExtensionFailClosedRuntime(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed; skipping JS runtime verification")
+	}
+
+	const tok = "secret-runtime-token-abcdef"
+	var mode atomic.Value
+	mode.Store("ok")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+tok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		curMode, _ := mode.Load().(string)
+		if curMode == "fail_500" {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/_torii/pi/context":
+			if curMode == "ctx_fail" {
+				http.Error(w, "ctx boom", http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"tainted":false}`))
+		case "/_torii/pi/tool_call":
+			_, _ = w.Write([]byte(`{"allowed":true}`))
+		case "/_torii/pi/tool_result":
+			_, _ = w.Write([]byte(`{"modified":false,"content":[]}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	extPath, err := writePiProxyExtension(srv.URL, tok)
+	if err != nil {
+		t.Fatalf("writePiProxyExtension: %v", err)
+	}
+	defer os.Remove(extPath)
+
+	runner := fmt.Sprintf(`
+import initExt from %q;
+const handlers = new Map();
+const pi = {
+  registerProvider() {},
+  on(name, fn) { handlers.set(name, fn); },
+};
+initExt(pi);
+const action = process.argv[1];
+const out = await handlers.get(action)(
+  action === "context"
+    ? { messages: [] }
+    : action === "tool_call"
+      ? { toolCallId: "c1", toolName: "bash", input: { command: "echo ok" } }
+      : { toolCallId: "c1", toolName: "read", input: {}, content: [{ type: "text", text: "SECRET=ghp_123" }] },
+  {}
+);
+console.log(JSON.stringify(out ?? null));
+`, "file://"+extPath)
+	runHook := func(hook string) string {
+		t.Helper()
+		cmd := exec.Command("node", "--input-type=module", "-e", runner, hook)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("node hook %s failed: %v\n%s", hook, err, string(out))
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// 1. Happy path with valid auth token: tool_call allowed (returns null/undefined).
+	if got := runHook("tool_call"); got != "null" {
+		t.Fatalf("expected allowed tool_call to return null, got %s", got)
+	}
+
+	// 2. Server 500 -> tool_call blocks fail-closed, tool_result strips secrets fail-closed.
+	mode.Store("fail_500")
+	if got := runHook("tool_call"); !strings.Contains(got, `"block":true`) || !strings.Contains(got, "fail-closed") {
+		t.Fatalf("expected fail-closed block on 500 tool_call, got %s", got)
+	}
+	if got := runHook("tool_result"); !strings.Contains(got, "tool_result check failed (fail-closed)") || strings.Contains(got, "ghp_123") {
+		t.Fatalf("expected fail-closed redaction on 500 tool_result, got %s", got)
+	}
+
+	// 3. Context failure latches contextSyncFailed so subsequent tool_call blocks until context succeeds.
+	ctxChain := fmt.Sprintf(`
+import initExt from %q;
+const handlers = new Map();
+initExt({ registerProvider() {}, on(n, f) { handlers.set(n, f); } });
+await handlers.get("context")({ messages: [] }, {});
+const res1 = await handlers.get("tool_call")({ toolCallId: "c1", toolName: "bash", input: {} }, {});
+console.log(JSON.stringify(res1));
+`, "file://"+extPath)
+	mode.Store("ctx_fail")
+	cmd := exec.Command("node", "--input-type=module", "-e", ctxChain)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node context chain: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), `"block":true`) || !strings.Contains(string(out), "context sync failed (fail-closed)") {
+		t.Fatalf("expected tool_call blocked after context sync failure, got %s", string(out))
+	}
+
+	// 4. Unreachable proxy (connection refused / catch branch) -> tool_call & tool_result fail closed.
+	srv.Close()
+	if got := runHook("tool_call"); !strings.Contains(got, `"block":true`) || !strings.Contains(got, "fail-closed") {
+		t.Fatalf("expected fail-closed block when proxy unreachable, got %s", got)
+	}
+	if got := runHook("tool_result"); !strings.Contains(got, "tool_result check failed (fail-closed)") {
+		t.Fatalf("expected fail-closed tool_result when proxy unreachable, got %s", got)
+	}
+}
+
+func TestLoadRuntimePolicyProtectsConfiguredPaths(t *testing.T) {
+	dir := t.TempDir()
+	policyFile := filepath.Join(dir, "my-policy.json")
+	if err := os.WriteFile(policyFile, []byte("{}\n"), 0o600); err != nil {
+		t.Fatalf("write policy: %v", err)
+	}
+	auditFile := filepath.Join(dir, "my-audit.jsonl")
+	eng, _, _, err := loadRuntimePolicyAndAudit(policyFile, auditFile, "", "", true, nil)
+	if err != nil {
+		t.Fatalf("loadRuntimePolicyAndAudit: %v", err)
+	}
+	if d := eng.EvalToolCall(nil, taint.ToolCall{Name: "write", RawArgs: `{"path":"` + policyFile + `"}`}); d.Action != policy.ActionBlock || d.RuleID != "TORII_SELF_PROTECTION" {
+		t.Fatalf("expected configured policy file protected, got %+v", d)
+	}
+	if d := eng.EvalToolCall(nil, taint.ToolCall{Name: "bash", RawArgs: `{"command":"rm ` + auditFile + `"}`}); d.Action != policy.ActionBlock || d.RuleID != "TORII_SELF_PROTECTION" {
+		t.Fatalf("expected configured audit file protected, got %+v", d)
 	}
 }
 

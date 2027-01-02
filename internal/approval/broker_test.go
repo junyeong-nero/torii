@@ -709,3 +709,44 @@ func TestQueueBrokerAttributionAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestQueueBrokerRandomApprovalIDs(t *testing.T) {
+	q := NewQueueBroker(DenyAllBroker{})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ids := make(chan string, 3)
+	go func() {
+		for range 3 {
+			ev, ok := q.PollEvent(ctx)
+			if !ok {
+				return
+			}
+			ids <- ev.ID
+			q.ResolveApproval(ev.ID, DecisionAllowOnce)
+		}
+	}()
+
+	seen := make(map[string]struct{})
+	for i := range 3 {
+		deadline := time.Now().Add(time.Second)
+		for !q.HasSubscribers() && time.Now().Before(deadline) {
+			time.Sleep(5 * time.Millisecond)
+		}
+		d, err := q.Approve(ctx, Request{Kind: "egress", Target: "example.com:443"})
+		if err != nil || d != DecisionAllowOnce {
+			t.Fatalf("approve %d: d=%v err=%v", i, d, err)
+		}
+		id := <-ids
+		if !strings.HasPrefix(id, "appr-") || len(id) != len("appr-")+32 {
+			t.Fatalf("expected appr-<32 hex chars>, got %q", id)
+		}
+		if id == fmt.Sprintf("appr-%d", i+1) {
+			t.Fatalf("approval ID must not be sequential: %q", id)
+		}
+		if _, dup := seen[id]; dup {
+			t.Fatalf("duplicate approval ID: %q", id)
+		}
+		seen[id] = struct{}{}
+	}
+}

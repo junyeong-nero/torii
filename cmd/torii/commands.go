@@ -63,6 +63,8 @@ func loadRuntimePolicyAndAudit(policyFlag, auditFlag, promptFlag, modeFlag strin
 	if err != nil {
 		return nil, nil, "", err
 	}
+	eng.AddProtectedPath(auditPath)
+	eng.AddProtectedPath(status.SessionsDir())
 
 	return eng, auditLog, effectivePrompt, nil
 }

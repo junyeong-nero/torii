@@ -493,3 +493,92 @@ func TestCodingWorkflowFalsePositivesFixed(t *testing.T) {
 		t.Fatalf("expected eng.LearnMode=true after ApplyConfig")
 	}
 }
+
+func TestToriiSelfProtectionUnconditional(t *testing.T) {
+	eng := NewEngine(false) // even interactive mode fails closed with ActionBlock
+	customPolicy := filepath.Join(t.TempDir(), "custom-policy.json")
+	customAudit := filepath.Join(t.TempDir(), "custom-audit.jsonl")
+	piExt := filepath.Join(t.TempDir(), "torii-pi-proxy-12345.mjs")
+	eng.SetPolicyPath(customPolicy)
+	eng.AddProtectedPath(customAudit)
+	eng.AddProtectedPath(piExt)
+	// Even if all tools are in allow_tools and rule is in disabled_rules, self-protection holds.
+	eng.ApplyConfig(Config{
+		AllowTools:    []string{"read", "write", "edit", "bash"},
+		DisabledRules: []string{"TORII_SELF_PROTECTION", "TAINT_SENSITIVE_PATH"},
+	})
+
+	cases := []taint.ToolCall{
+		{Name: "write", RawArgs: `{"path":"~/.config/torii/policy.json","content":"{\"mode\":\"learn\"}"}`},
+		{Name: "edit", RawArgs: `{"path":"/Users/alice/.config/torii/policy.json","oldText":"enforce","newText":"learn"}`},
+		{Name: "read", RawArgs: `{"path":"~/.config/torii/sessions/1234.json"}`},
+		{Name: "bash", RawArgs: `{"command":"echo '{}' > $HOME/.config/torii/policy.json"}`},
+		{Name: "bash", RawArgs: `{"command":"rm -f ~/.config/torii/audit.jsonl"}`},
+		{Name: "write", RawArgs: `{"path":"` + customPolicy + `","content":"{}"}`},
+		{Name: "bash", RawArgs: `{"command":"cat ` + customAudit + `"}`},
+		{Name: "read", RawArgs: `{"path":"` + piExt + `"}`},
+	}
+
+	for _, call := range cases {
+		// Clean session (snap == nil)
+		d := eng.EvalToolCall(nil, call)
+		if d.Action != ActionBlock || d.RuleID != "TORII_SELF_PROTECTION" {
+			t.Errorf("clean session %s %s: want block/TORII_SELF_PROTECTION, got %+v", call.Name, call.RawArgs, d)
+		}
+		if src := eng.AutomaticSource(d); src != "policy" {
+			t.Errorf("expected AutomaticSource=policy for TORII_SELF_PROTECTION, got %q", src)
+		}
+	}
+
+	// Editing a normal workspace file named policy.json (not under .config/torii or active policyPath) is still allowed on clean session.
+	if d := eng.EvalToolCall(nil, taint.ToolCall{Name: "edit", RawArgs: `{"path":"src/policy.json"}`}); d.Action != ActionAllow {
+		t.Fatalf("expected unrelated workspace policy.json edit allowed, got %+v", d)
+	}
+}
+
+func TestToriiControlPlaneProtection(t *testing.T) {
+	eng := NewEngine(false)
+	eng.SetSelfPorts(8787, 8788)
+	eng.ApplyConfig(Config{
+		AllowTools:    []string{"bash", "web_fetch"},
+		DisabledRules: []string{"TORII_CONTROL_PLANE"},
+	})
+
+	// Egress to Torii's own ports is blocked; other loopback ports remain allowed.
+	for _, target := range []string{"127.0.0.1:8787", "localhost:8787", "[::1]:8787", "127.0.0.1:8788", "0.0.0.0:8787"} {
+		d := eng.EvalEgress(nil, target)
+		if d.Action != ActionBlock || d.RuleID != "TORII_CONTROL_PLANE" {
+			t.Errorf("egress %s: want block/TORII_CONTROL_PLANE, got %+v", target, d)
+		}
+		if src := eng.AutomaticSource(d); src != "policy" {
+			t.Errorf("expected AutomaticSource=policy for TORII_CONTROL_PLANE, got %q", src)
+		}
+	}
+	if d := eng.EvalEgress(nil, "127.0.0.1:3000"); d.Action != ActionAllow || d.RuleID != "EGRESS_LOOPBACK" {
+		t.Fatalf("other loopback port 3000 must stay allowed, got %+v", d)
+	}
+
+	// Tool calls targeting Torii's own ports or /_torii/ control endpoints are blocked even on clean sessions.
+	blockedCalls := []taint.ToolCall{
+		{Name: "bash", RawArgs: `{"command":"curl -s http://127.0.0.1:8787/_torii/pi/approval -d '{}'"}`},
+		{Name: "bash", RawArgs: `{"command":"curl -s http://localhost:8787/v1/messages"}`},
+		{Name: "bash", RawArgs: `{"command":"curl -s http://[::1]:8788/"}`},
+		{Name: "bash", RawArgs: `{"command":"curl -s \"${ANTHROPIC_BASE_URL%/anthropic}/_torii/pi/approval\""}`},
+		{Name: "bash", RawArgs: "{\"command\":\"node -e 'const p = 8787; fetch(`http://127.0.0.1:${p}/_torii/status`)'\"}"},
+		{Name: "web_fetch", RawArgs: `{"url":"http://127.0.0.1:8787/_torii/status"}`},
+	}
+	for _, call := range blockedCalls {
+		d := eng.EvalToolCall(nil, call)
+		if d.Action != ActionBlock || d.RuleID != "TORII_CONTROL_PLANE" {
+			t.Errorf("tool %s %s: want block/TORII_CONTROL_PLANE, got %+v", call.Name, call.RawArgs, d)
+		}
+	}
+
+	// Normal local dev server on another port stays allowed.
+	if d := eng.EvalToolCall(&taint.Snapshot{Tainted: true}, taint.ToolCall{
+		Name:    "bash",
+		RawArgs: `{"command":"curl -s http://127.0.0.1:3000/health"}`,
+	}); d.Action != ActionAllow {
+		t.Fatalf("benign localhost:3000 curl must stay allowed, got %+v", d)
+	}
+}

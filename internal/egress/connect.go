@@ -20,16 +20,17 @@ import (
 
 // ConnectProxy is a CA-free HTTP CONNECT domain egress proxy coupled to Torii's SessionStore.
 type ConnectProxy struct {
-	Store     *taint.SessionStore
-	Policy    *policy.Engine
-	Broker    approval.Broker
-	Audit     *audit.Logger
-	Status    *status.Tracker
-	Notify    func(level, message string)
-	SessionID string
-	Logger    *log.Logger
-	Verbose   bool
-	Dial      func(ctx context.Context, network, addr string) (net.Conn, error)
+	Store                *taint.SessionStore
+	Policy               *policy.Engine
+	Broker               approval.Broker
+	Audit                *audit.Logger
+	Status               *status.Tracker
+	Notify               func(level, message string)
+	SessionID            string
+	AllowSessionOverride bool
+	Logger               *log.Logger
+	Verbose              bool
+	Dial                 func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 func (p *ConnectProxy) notify(level, msg string) {
@@ -57,12 +58,32 @@ func NewConnectProxy(store *taint.SessionStore, eng *policy.Engine, broker appro
 	}
 }
 
-func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	sid := r.Header.Get("X-Torii-Session")
-	if sid == "" {
-		sid = p.SessionID
+func (p *ConnectProxy) resolveSession(r *http.Request) (string, *taint.SessionState) {
+	if !p.AllowSessionOverride {
+		return p.SessionID, p.Store.Get(p.SessionID)
 	}
-	sess := p.Store.Get(sid)
+	reqSID := strings.TrimSpace(r.Header.Get("X-Torii-Session"))
+	if reqSID == "" || reqSID == p.SessionID {
+		return p.SessionID, p.Store.Get(p.SessionID)
+	}
+	if sess, ok := p.Store.Lookup(reqSID); ok {
+		return reqSID, sess
+	}
+	// Unknown session ID on multi-session egress: never auto-create a clean session in Store.
+	// If any active session is tainted, fail safe by treating the unknown session as tainted.
+	ephemeral := taint.NewSessionState()
+	ephemeral.ID = reqSID
+	if p.Store.AnyTainted() {
+		ephemeral.ApplySnapshot(&taint.Snapshot{
+			Tainted:          true,
+			UntrustedSources: []string{"unknown_session"},
+		}, nil)
+	}
+	return reqSID, ephemeral
+}
+
+func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	sid, sess := p.resolveSession(r)
 
 	target := r.Host
 	if target == "" && r.URL != nil {
@@ -82,7 +103,7 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			SourceTool: decision.SourceTool, Reason: decision.Reason,
 			DecisionSource: p.Policy.AutomaticSource(decision),
 		}
-		if decision.Mode == "learn" {
+		if decision.Mode == "learn" && decision.RuleID != "TORII_SELF_PROTECTION" && decision.RuleID != "TORII_CONTROL_PLANE" {
 			if p.Verbose {
 				p.Logger.Printf("[torii learn] egress would_block %s (%s): %s", target, decision.RuleID, decision.Reason)
 			}
@@ -226,6 +247,7 @@ func (p *ConnectProxy) handleConnect(w http.ResponseWriter, r *http.Request, tar
 func (p *ConnectProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
+	outReq.Header.Del("X-Torii-Session")
 	if outReq.URL.Scheme == "" {
 		outReq.URL.Scheme = "http"
 	}
