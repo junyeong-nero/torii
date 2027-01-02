@@ -45,14 +45,14 @@ func (e *Engine) ConfigureRuntime(path, project, override string, cfg Config, lo
 // or single-label TLD wildcard (e.g. "*", "*.*", "*.com") that must not hot-reload onto
 // an enforcing process.
 func isOverlyBroadHostPattern(pattern string) bool {
-	p := strings.ToLower(strings.TrimSpace(pattern))
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(pattern)), ".")
 	if !strings.Contains(p, "*") {
 		return false
 	}
 	if !strings.HasPrefix(p, "*.") {
 		return true
 	}
-	rest := strings.TrimPrefix(p, "*.")
+	rest := strings.TrimRight(strings.TrimPrefix(p, "*."), ".")
 	if rest == "" || strings.Contains(rest, "*") {
 		return true
 	}

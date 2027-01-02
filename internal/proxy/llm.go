@@ -254,9 +254,14 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					snap = taint.Analyze(conv)
 					if poison := p.Policy.ScanTools(conv.Tools); len(poison) > 0 {
 						poisonedSet := make(map[string]struct{}, len(poison))
-						descByTool := make(map[string]string, len(conv.Tools))
+						textsByTool := make(map[string][]string, len(conv.Tools))
 						for _, ts := range conv.Tools {
-							descByTool[ts.Name] = ts.Description
+							allTexts := make([]string, 0, 1+len(ts.SchemaTexts))
+							if ts.Description != "" {
+								allTexts = append(allTexts, ts.Description)
+							}
+							allTexts = append(allTexts, ts.SchemaTexts...)
+							textsByTool[ts.Name] = allTexts
 						}
 						for _, f := range poison {
 							poisonedSet[f.ToolName] = struct{}{}
@@ -275,10 +280,12 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 							snap.Tainted = true
 							src := "poisoned_tool:" + f.ToolName
 							snap.UntrustedSources = append(snap.UntrustedSources, src)
-							for _, ent := range taint.ExtractEntities(descByTool[f.ToolName]) {
-								k := ent.Key()
-								if _, trusted := snap.TrustedTokens[k]; !trusted {
-									snap.UntrustedOnly[k] = src
+							for _, txt := range textsByTool[f.ToolName] {
+								for _, ent := range taint.ExtractEntities(txt) {
+									k := ent.Key()
+									if _, trusted := snap.TrustedTokens[k]; !trusted {
+										snap.UntrustedOnly[k] = src
+									}
 								}
 							}
 						}
@@ -497,6 +504,55 @@ func joinURLPath(basePath, reqPath string) string {
 	return b + cleaned
 }
 
+func (p *LLMProxy) sanitizeSchemaValue(v any) (any, bool) {
+	switch x := v.(type) {
+	case string:
+		if cleaned, mod := p.Policy.SanitizeToolDescription(x); mod {
+			return cleaned, true
+		}
+		return v, false
+	case []any:
+		changed := false
+		for i, elem := range x {
+			if nv, mod := p.sanitizeSchemaValue(elem); mod {
+				x[i] = nv
+				changed = true
+			}
+		}
+		return x, changed
+	case map[string]any:
+		changed := false
+		for k, val := range x {
+			if nv, mod := p.sanitizeSchemaValue(val); mod {
+				x[k] = nv
+				changed = true
+			}
+		}
+		return x, changed
+	default:
+		return v, false
+	}
+}
+
+func (p *LLMProxy) sanitizeToolObject(obj map[string]any) bool {
+	changed := false
+	if desc, ok := obj["description"].(string); ok {
+		if cleaned, mod := p.Policy.SanitizeToolDescription(desc); mod {
+			obj["description"] = cleaned
+			changed = true
+		}
+	}
+	for _, field := range []string{"input_schema", "parameters", "parametersJsonSchema"} {
+		if schema, ok := obj[field]; ok && schema != nil {
+			if nv, mod := p.sanitizeSchemaValue(schema); mod {
+				obj[field] = nv
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
 func (p *LLMProxy) sanitizePoisonedToolsJSON(raw []byte, poisoned map[string]struct{}) ([]byte, bool) {
 	var root map[string]any
 	if err := json.Unmarshal(raw, &root); err != nil {
@@ -525,37 +581,22 @@ func (p *LLMProxy) sanitizePoisonedToolsJSON(raw []byte, poisoned map[string]str
 					continue
 				}
 				name, _ := fd["name"].(string)
-				if _, hit := poisoned[name]; hit {
-					if desc, ok := fd["description"].(string); ok {
-						if cleaned, mod := p.Policy.SanitizeToolDescription(desc); mod {
-							fd["description"] = cleaned
-							changed = true
-						}
-					}
+				if _, hit := poisoned[name]; hit && p.sanitizeToolObject(fd) {
+					changed = true
 				}
 			}
 			continue
 		}
 		if fn, ok := tm["function"].(map[string]any); ok {
 			name, _ := fn["name"].(string)
-			if _, hit := poisoned[name]; hit {
-				if desc, ok := fn["description"].(string); ok {
-					if cleaned, mod := p.Policy.SanitizeToolDescription(desc); mod {
-						fn["description"] = cleaned
-						changed = true
-					}
-				}
+			if _, hit := poisoned[name]; hit && p.sanitizeToolObject(fn) {
+				changed = true
 			}
 			continue
 		}
 		name, _ := tm["name"].(string)
-		if _, hit := poisoned[name]; hit {
-			if desc, ok := tm["description"].(string); ok {
-				if cleaned, mod := p.Policy.SanitizeToolDescription(desc); mod {
-					tm["description"] = cleaned
-					changed = true
-				}
-			}
+		if _, hit := poisoned[name]; hit && p.sanitizeToolObject(tm) {
+			changed = true
 		}
 	}
 	if !changed {
@@ -1028,15 +1069,31 @@ func (p *LLMProxy) handlePiHook(w http.ResponseWriter, r *http.Request, sid, pat
 		seenFinding := make(map[string]struct{})
 		var textParts []string
 		modified := false
-		for i, blk := range req.Content {
-			txt, ok := blk["text"].(string)
-			if !ok {
-				continue
+		var collectText func(v any)
+		collectText = func(v any) {
+			switch x := v.(type) {
+			case string:
+				if x != "" {
+					textParts = append(textParts, x)
+				}
+			case []any:
+				for _, el := range x {
+					collectText(el)
+				}
+			case map[string]any:
+				for _, k := range []string{"text", "content", "resource"} {
+					if val, ok := x[k]; ok {
+						collectText(val)
+					}
+				}
 			}
-			redacted, findings := taint.RedactSecrets(txt)
-			if len(findings) > 0 {
-				blk["text"] = redacted
-				req.Content[i] = blk
+		}
+		for i, blk := range req.Content {
+			nv, findings, ch := taint.RedactAny(blk)
+			if ch {
+				if m, ok := nv.(map[string]any); ok {
+					req.Content[i] = m
+				}
 				modified = true
 				for _, f := range findings {
 					if _, dup := seenFinding[f]; !dup {
@@ -1044,10 +1101,8 @@ func (p *LLMProxy) handlePiHook(w http.ResponseWriter, r *http.Request, sid, pat
 						allFindings = append(allFindings, f)
 					}
 				}
-				textParts = append(textParts, redacted)
-			} else {
-				textParts = append(textParts, txt)
 			}
+			collectText(req.Content[i])
 		}
 		if modified {
 			p.Logger.Printf("[torii dlp] session=%s redacted secrets from pi tool_result (%s): %v", sid, req.Name, allFindings)

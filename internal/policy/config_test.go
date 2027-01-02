@@ -107,3 +107,45 @@ func TestPolicyConfigEnforcement(t *testing.T) {
 		t.Fatalf("expected disabled TAINT_DESTRUCTIVE_MUTATION to allow, got %+v", d)
 	}
 }
+
+func TestHostPatternValidationAndTrailingDots(t *testing.T) {
+	invalidConfigs := []string{
+		`{"allow_hosts":["https://example.com"]}`,
+		`{"allow_hosts":["example.com:443"]}`,
+		`{"allow_hosts":["example.com/path"]}`,
+		`{"allow_hosts":["bad host.com"]}`,
+		`{"allow_hosts":["*"]}`,
+		`{"allow_hosts":["*."]}`,
+		`{"allow_hosts":["*.com"]}`,
+		`{"allow_hosts":["*.com."]}`,
+		`{"allow_hosts":["*.*.example.com"]}`,
+		`{"deny_hosts":["http://evil.com"]}`,
+		`{"deny_hosts":["evil.com:8080"]}`,
+		`{"project_allow_hosts":{"/proj":["*.org"]}}`,
+	}
+	for _, raw := range invalidConfigs {
+		if _, err := ParseConfig([]byte(raw)); err == nil {
+			t.Errorf("expected ParseConfig error for %s", raw)
+		}
+	}
+
+	validConfigs := []string{
+		`{"allow_hosts":["api.github.com","*.example.com","127.0.0.1","::1","example.com."]}`,
+		`{"deny_hosts":["169.254.169.254","*.evil.example.com"]}`,
+	}
+	for _, raw := range validConfigs {
+		if _, err := ParseConfig([]byte(raw)); err != nil {
+			t.Errorf("expected ParseConfig success for %s, got err=%v", raw, err)
+		}
+	}
+
+	if !matchHostPattern("example.com.", "example.com...") {
+		t.Fatal("expected trailing dots normalized in exact matchHostPattern")
+	}
+	if !matchHostPattern("*.example.com.", "sub.example.com...") {
+		t.Fatal("expected trailing dots normalized in wildcard matchHostPattern")
+	}
+	if !matchHostPattern("::ffff:169.254.169.254", "169.254.169.254") {
+		t.Fatal("expected IPv4-mapped IPv6 canonicalized in matchHostPattern")
+	}
+}

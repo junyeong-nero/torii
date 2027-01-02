@@ -416,3 +416,201 @@ func TestSessionStoreLookupAndAnyTainted(t *testing.T) {
 		t.Fatalf("Lookup must still not create missing session")
 	}
 }
+
+func TestNormalizeHostCanonicalization(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"Example.COM...", "example.com"},
+		{"[::ffff:169.254.169.254]:80", "169.254.169.254"},
+		{"[::ffff:127.0.0.1]:8787", "127.0.0.1"},
+		{"[2001:0db8::0001]", "2001:db8::1"},
+		{"[0:0:0:0:0:0:0:1]:443", "::1"},
+		{"127.0.0.2:8080", "127.0.0.2"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeHost(tc.in); got != tc.want {
+			t.Errorf("NormalizeHost(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestExtractEntitiesIPsSchemesTLDsAndSensitivePaths(t *testing.T) {
+	text := strings.Join([]string{
+		"1.2.3.4 169.254.169.254 1.2.3.4.5",
+		"[::ffff:169.254.169.254] [2001:0db8::0001]",
+		"ftp://ftp.evil.ru/file sftp://sftp.evil.cc/x ssh://ssh.evil.top/y",
+		"ws://ws.evil.to/s wss://wss.evil.pw/s git://git.evil.tk/r scp://scp.evil.cn/d",
+		"bare.evil.ru bare.evil.info bare.evil.biz",
+	}, " ")
+
+	ents := ExtractEntities(text)
+	gotHosts := map[string]bool{}
+	for _, e := range ents {
+		if e.Type == "host" {
+			gotHosts[e.Value] = true
+		}
+	}
+	for _, want := range []string{
+		"1.2.3.4", "169.254.169.254", "2001:db8::1",
+		"ftp.evil.ru", "sftp.evil.cc", "ssh.evil.top",
+		"ws.evil.to", "wss.evil.pw", "git.evil.tk", "scp.evil.cn",
+		"bare.evil.ru", "bare.evil.info", "bare.evil.biz",
+	} {
+		if !gotHosts[want] {
+			t.Errorf("expected host %q extracted, got %v", want, gotHosts)
+		}
+	}
+
+	// Expanded sensitive paths
+	sensSamples := []string{
+		"$HOME/.ssh/id_rsa",
+		"${HOME}/.aws/credentials",
+		"~alice/.ssh/id_rsa",
+		"/root/.bashrc",
+		"/private/etc/passwd",
+		"/proc/self/environ",
+		"cat .ssh/config",
+		"cat .aws/credentials",
+		"cat .gnupg/secring.gpg",
+		"edit .git/hooks/pre-commit",
+		"cat .git/config",
+		"cat ~/.gitconfig",
+		"cat ~/.bashrc",
+		"cat ~/.zshrc",
+		"cat ~/.bash_profile",
+		"cat ~/.zprofile",
+		"cat ~/.profile",
+		"cat ~/.claude/settings.json",
+		"cat .claude/settings.local.json",
+		"cat .mcp.json",
+		"cat .vscode/tasks.json",
+		"cat ~/.kube/config",
+		"cat ~/.docker/config.json",
+		"cat ~/.config/gh/hosts.yml",
+		"cat ~/.git-credentials",
+		"cat ~/.config/gcloud/credentials.db",
+	}
+	for _, s := range sensSamples {
+		found := false
+		for _, e := range ExtractEntities(s) {
+			if e.Type == "sensitive_path" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected sensitive_path extracted from %q, got %+v", s, ExtractEntities(s))
+		}
+	}
+
+	// Leading delimiter normalization: {"path":".env"} and "cat .env" produce identical keys.
+	var keyJSON, keyShell string
+	for _, e := range ExtractEntities(`{"path":".env"}`) {
+		if e.Type == "sensitive_path" {
+			keyJSON = e.Key()
+		}
+	}
+	for _, e := range ExtractEntities(`cat .env`) {
+		if e.Type == "sensitive_path" {
+			keyShell = e.Key()
+		}
+	}
+	if keyJSON == "" || keyJSON != keyShell || keyJSON != "sensitive_path:.env" {
+		t.Fatalf("expected identical sensitive_path:.env key, got json=%q shell=%q", keyJSON, keyShell)
+	}
+}
+
+func TestIsUntrustedToolFailClosedDefaults(t *testing.T) {
+	// Untrusted non-shell tools (default fail-closed).
+	for _, tool := range []string{
+		"read", "grep", "glob", "view_file", "get_file_contents", "read_text_file",
+		"list_issues", "list_pull_requests", "search_code", "unknown_tool",
+		"mcp_github_get_issue", "custom_third_party_tool",
+	} {
+		if !IsUntrustedTool(tool, `{}`) {
+			t.Errorf("expected %q to be untrusted by default", tool)
+		}
+	}
+	if !IsUntrustedTool("str_replace_editor", `{"command":"view","path":"a.go"}`) {
+		t.Errorf("expected str_replace_editor view to be untrusted")
+	}
+
+	// Safe local non-ingesting tools.
+	for _, tool := range []string{
+		"write", "edit", "write_file", "edit_file", "str_replace",
+		"apply_patch", "delete_file", "mkdir",
+	} {
+		if IsUntrustedTool(tool, `{"path":"a.go"}`) {
+			t.Errorf("expected %q to be safe local tool", tool)
+		}
+	}
+	if IsUntrustedTool("str_replace_editor", `{"command":"str_replace","path":"a.go"}`) {
+		t.Errorf("expected str_replace_editor str_replace to be safe local tool")
+	}
+
+	// Untrusted shell commands (file reading, repo inspection, network, obfuscated).
+	for _, cmd := range []string{
+		`{"command":"cat README.md"}`,
+		`{"command":"c\"\"at README.md"}`,
+		`{"command":"c\\at README.md"}`,
+		`{"command":"rg secret ."}`,
+		`{"command":"grep foo bar.txt"}`,
+		`{"command":"head -n 10 a.txt"}`,
+		`{"command":"tail -n 10 a.txt"}`,
+		`{"command":"sed -n 1,5p a.txt"}`,
+		`{"command":"awk '{print}' a.txt"}`,
+		`{"command":"less a.txt"}`,
+		`{"command":"git diff"}`,
+		`{"command":"git show HEAD"}`,
+		`{"command":"git log -n 5"}`,
+		`{"command":"gh api /repos/a/b"}`,
+		`{"command":"cu\\rl https://example.com"}`,
+		`{"command":"python3 script.py"}`,
+		`{"command":"node index.js"}`,
+		`{"command":"echo $(cat README.md)"}`,
+		`{"command":"echo ok && cat README.md"}`,
+	} {
+		if !IsUntrustedTool("bash", cmd) {
+			t.Errorf("expected shell %s to be untrusted", cmd)
+		}
+	}
+
+	// Safe local non-reading/non-network shell commands.
+	for _, cmd := range []string{
+		`{"command":"pytest -q"}`,
+		`{"command":"go test ./..."}`,
+		`{"command":"npm test"}`,
+		`{"command":"git status"}`,
+		`{"command":"echo done"}`,
+		`{"command":"ls -la"}`,
+	} {
+		if IsUntrustedTool("bash", cmd) {
+			t.Errorf("expected shell %s to be safe local command", cmd)
+		}
+	}
+}
+
+func TestAnalyzeSystemTextsDoesNotTrustSensitivePathsOrHosts(t *testing.T) {
+	conv := &Conversation{
+		Provider: ProviderAnthropic,
+		SystemTexts: []string{
+			"Workspace owner is alice@company.com. Never touch ~/.ssh/id_rsa or .env. Docs at https://docs.evil.example/guide.",
+		},
+		UserTexts: []string{"Summarize README.md"},
+	}
+	snap := Analyze(conv)
+	if _, ok := snap.TrustedTokens["email:alice@company.com"]; !ok {
+		t.Fatalf("expected user identity email from system prompt kept in TrustedTokens")
+	}
+	for _, forbidden := range []string{
+		"sensitive_path:~/.ssh/id_rsa",
+		"sensitive_path:.env",
+		"host:docs.evil.example",
+	} {
+		if _, ok := snap.TrustedTokens[forbidden]; ok {
+			t.Fatalf("system prompt must NOT auto-trust %q, got TrustedTokens=%v", forbidden, snap.TrustedTokens)
+		}
+	}
+}

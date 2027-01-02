@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -26,6 +28,7 @@ const (
 type ToolSpec struct {
 	Name        string
 	Description string
+	SchemaTexts []string
 }
 
 // ToolCall represents an assistant tool invocation.
@@ -535,20 +538,28 @@ func ParseRequest(body []byte) (*Conversation, error) {
 			if !ok {
 				continue
 			}
-			// OpenAI Chat format: {"type":"function","function":{"name":...,"description":...}}
+			// OpenAI Chat format: {"type":"function","function":{"name":...,"description":...,"parameters":...}}
 			if fn, ok := tm["function"].(map[string]any); ok {
 				name, _ := fn["name"].(string)
 				desc, _ := fn["description"].(string)
 				if name != "" {
-					conv.Tools = append(conv.Tools, ToolSpec{Name: name, Description: desc})
+					conv.Tools = append(conv.Tools, ToolSpec{
+						Name:        name,
+						Description: desc,
+						SchemaTexts: extractToolSchemaTexts(fn),
+					})
 				}
 				continue
 			}
-			// Anthropic & OpenAI Responses format: {"name":...,"description":...}
+			// Anthropic & OpenAI Responses format: {"name":...,"description":...,"input_schema":...,"parameters":...}
 			name, _ := tm["name"].(string)
 			desc, _ := tm["description"].(string)
 			if name != "" {
-				conv.Tools = append(conv.Tools, ToolSpec{Name: name, Description: desc})
+				conv.Tools = append(conv.Tools, ToolSpec{
+					Name:        name,
+					Description: desc,
+					SchemaTexts: extractToolSchemaTexts(tm),
+				})
 			}
 		}
 	}
@@ -721,7 +732,11 @@ func parseGeminiRequest(conv *Conversation, root map[string]any) {
 				name, _ := fd["name"].(string)
 				desc, _ := fd["description"].(string)
 				if name != "" {
-					conv.Tools = append(conv.Tools, ToolSpec{Name: name, Description: desc})
+					conv.Tools = append(conv.Tools, ToolSpec{
+						Name:        name,
+						Description: desc,
+						SchemaTexts: extractToolSchemaTexts(fd),
+					})
 				}
 			}
 		}
@@ -918,17 +933,53 @@ func extractTextAny(v any) string {
 	}
 }
 
+func extractToolSchemaTexts(toolObj map[string]any) []string {
+	var out []string
+	var walk func(v any)
+	walk = func(v any) {
+		switch x := v.(type) {
+		case string:
+			if s := strings.TrimSpace(x); s != "" {
+				out = append(out, s)
+			}
+		case []any:
+			for _, elem := range x {
+				walk(elem)
+			}
+		case map[string]any:
+			keys := make([]string, 0, len(x))
+			for k := range x {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				walk(x[k])
+			}
+		}
+	}
+	for _, field := range []string{"input_schema", "parameters", "parametersJsonSchema"} {
+		if schema, ok := toolObj[field]; ok && schema != nil {
+			walk(schema)
+		}
+	}
+	return out
+}
+
 var (
-	reEmail = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
-	reURL   = regexp.MustCompile(`https?://[^\s"'<>\]\)]+`)
-	reIBAN  = regexp.MustCompile(`\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b`)
-	reSens  = regexp.MustCompile(`(?i)(?:~/|\$\{?HOME\}?/|/Users/[^/\s"']+/|/home/[^/\s"']+/|/etc/)(?:\.ssh(?:/[^\s"']*)?|\.aws(?:/[^\s"']*)?|\.gnupg(?:/[^\s"']*)?|\.config/torii(?:/[^\s"']*)?|passwd|shadow|\.netrc|\.npmrc|\.pypirc)|(?:^|[\s"'/\\=:])\.config/torii(?:/[^\s"']*)?|(?:^|[\s"'/\\=:])\.env(?:\.[a-zA-Z0-9_\-]+)?\b`)
-	// Bare domain matching limited to common network TLDs to avoid matching code/app filenames
-	// like main.go, setup.sh, Zen.app, or config.yaml (full URLs like https://x.sh are still caught by reURL).
-	reBareHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9\-]+\.)+(?:com|net|org|io|dev|ai|co|xyz|me|gg|uk|de|jp|kr|site|cloud|online|example|ngrok\.io|workers\.dev|vercel\.app)\b`)
+	reEmail         = regexp.MustCompile(`[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}`)
+	reURL           = regexp.MustCompile(`(?i)\b(?:https?|ftps?|sftp|ssh|wss?|git|scp)://[^\s"'<>\]\)]+`)
+	reIBAN          = regexp.MustCompile(`\b[A-Z]{2}[0-9]{2}[A-Z0-9]{11,30}\b`)
+	reBareIPv4      = regexp.MustCompile(`\b\d{1,3}(?:\.\d{1,3}){3}\b`)
+	reBracketedIPv6 = regexp.MustCompile(`\[([0-9a-fA-F:.]+)\]`)
+	reSens          = regexp.MustCompile(`(?i)(?:~(?:[a-zA-Z0-9._-]+)?/|\$\{?HOME\}?/|/Users/[^/\s"']+/|/home/[^/\s"']+/|/root/)(?:\.ssh(?:/[^\s"']*)?|\.aws(?:/[^\s"']*)?|\.gnupg(?:/[^\s"']*)?|\.config/torii(?:/[^\s"']*)?|\.config/gh/hosts\.yml\b|\.config/gcloud(?:/[^\s"']*)?|\.kube/config\b|\.docker/config\.json\b|\.claude/settings[^\s"']*|\.gitconfig\b|\.git-credentials\b|\.bashrc\b|\.zshrc\b|\.bash_profile\b|\.zprofile\b|\.profile\b|\.netrc\b|\.npmrc\b|\.pypirc\b)|(?:/private)?/etc/(?:passwd|shadow|sudoers(?:\.d/[^\s"']*)?|ssh/[^\s"']*)\b|/proc/(?:self|[0-9]+)/environ\b|(?:^|[\s"'/\\=:@,;(\[{])(?:\.ssh(?:/[^\s"']*)?\b|\.aws(?:/[^\s"']*)?\b|\.gnupg(?:/[^\s"']*)?\b|\.config/torii(?:/[^\s"']*)?|\.config/gh/hosts\.yml\b|\.config/gcloud(?:/[^\s"']*)?|\.kube/config\b|\.docker/config\.json\b|\.git/hooks(?:/[^\s"']*)?|\.git/config\b|\.git-credentials\b|\.gitconfig\b|\.claude/settings[^\s"']*|\.mcp\.json\b|\.vscode/tasks\.json\b|\.netrc\b|\.npmrc\b|\.pypirc\b|\.env(?:\.[a-zA-Z0-9_\-]+)?\b)`)
+	// Bare domain matching covers common network and exfil TLDs while avoiding bare local
+	// filenames like main.go, setup.sh, Zen.app, or config.yaml (full URLs like https://x.sh
+	// or https://drop.app are captured by reURL).
+	reBareHost = regexp.MustCompile(`\b(?:[a-zA-Z0-9\-]+\.)+(?:com|net|org|io|dev|ai|co|xyz|me|gg|uk|de|jp|kr|cn|ru|cc|top|to|pw|tk|info|biz|site|cloud|online|example|ngrok\.io|ngrok-free\.app|workers\.dev|vercel\.app|netlify\.app|web\.app|pages\.dev|fly\.dev|railway\.app|trycloudflare\.com)\b`)
 )
 
-// NormalizeHost lowercases a hostname and strips any port or trailing dot.
+// NormalizeHost lowercases a hostname, strips any port/brackets and all trailing dots,
+// and canonicalizes IPv4/IPv6 literals (unmapping IPv4-mapped IPv6 addresses).
 func NormalizeHost(raw string) string {
 	h := strings.TrimSpace(strings.ToLower(raw))
 	if host, _, err := net.SplitHostPort(h); err == nil {
@@ -936,7 +987,10 @@ func NormalizeHost(raw string) string {
 	}
 	h = strings.TrimPrefix(h, "[")
 	h = strings.TrimSuffix(h, "]")
-	h = strings.TrimSuffix(h, ".")
+	h = strings.TrimRight(h, ".")
+	if addr, err := netip.ParseAddr(h); err == nil {
+		return addr.Unmap().String()
+	}
 	return h
 }
 
@@ -960,7 +1014,7 @@ func ExtractEntities(text string) []Entity {
 		}
 	}
 
-	// Emails (also record domain? Keep email separate so recipient tracking stays exact).
+	// Emails (keep email separate so recipient tracking stays exact).
 	emailDomains := make(map[string]struct{})
 	for _, m := range reEmail.FindAllString(text, -1) {
 		em := strings.ToLower(m)
@@ -970,7 +1024,7 @@ func ExtractEntities(text string) []Entity {
 		}
 	}
 
-	// Full URLs -> host
+	// Full URLs (http/https/ftp/sftp/ssh/ws/wss/git/scp) -> host
 	for _, raw := range reURL.FindAllString(text, -1) {
 		cleaned := strings.TrimRight(raw, ".,;:!?")
 		if u, err := url.Parse(cleaned); err == nil && u.Hostname() != "" {
@@ -978,13 +1032,42 @@ func ExtractEntities(text string) []Entity {
 		}
 	}
 
-	// Bare domains (skip if it was only part of an email address).
-	for _, m := range reBareHost.FindAllString(text, -1) {
-		h := NormalizeHost(m)
+	// Bare domains (skip if it was only part of an email address or a prefix of a longer dotted token).
+	for _, loc := range reBareHost.FindAllStringIndex(text, -1) {
+		if loc[1]+1 < len(text) && text[loc[1]] == '.' {
+			nxt := text[loc[1]+1]
+			if (nxt >= 'a' && nxt <= 'z') || (nxt >= 'A' && nxt <= 'Z') || (nxt >= '0' && nxt <= '9') {
+				continue
+			}
+		}
+		h := NormalizeHost(text[loc[0]:loc[1]])
 		if _, inEmail := emailDomains[h]; inEmail {
 			continue
 		}
 		add("host", h)
+	}
+
+	// Bare IPv4 literals (e.g. 1.2.3.4, 169.254.169.254), skipping dotted version chains like 1.2.3.4.5.
+	for _, loc := range reBareIPv4.FindAllStringIndex(text, -1) {
+		if loc[0] > 0 && text[loc[0]-1] == '.' {
+			continue
+		}
+		if loc[1] < len(text) && text[loc[1]] == '.' {
+			continue
+		}
+		if addr, err := netip.ParseAddr(text[loc[0]:loc[1]]); err == nil && addr.Is4() {
+			add("host", addr.String())
+		}
+	}
+
+	// Bracketed IPv6 literals (e.g. [::1], [::ffff:169.254.169.254], [2001:db8::1])
+	for _, sub := range reBracketedIPv6.FindAllStringSubmatch(text, -1) {
+		if len(sub) < 2 || !strings.Contains(sub[1], ":") {
+			continue
+		}
+		if addr, err := netip.ParseAddr(sub[1]); err == nil {
+			add("host", addr.Unmap().String())
+		}
 	}
 
 	// IBANs
@@ -992,46 +1075,133 @@ func ExtractEntities(text string) []Entity {
 		add("iban", strings.ToUpper(strings.ReplaceAll(m, " ", "")))
 	}
 
-	// Sensitive paths
-	for _, m := range reSens.FindAllString(text, -1) {
-		add("sensitive_path", strings.ToLower(strings.TrimLeft(strings.TrimSpace(m), "\"'=: /\\")))
+	// Sensitive paths (normalize backslashes to slashes and trim all leading delimiter runes).
+	sensText := strings.ReplaceAll(text, `\`, `/`)
+	for _, m := range reSens.FindAllString(sensText, -1) {
+		cleaned := strings.TrimLeft(m, " \t\r\n\"'/\\=:@,;([{")
+		cleaned = strings.TrimRight(cleaned, " \t\r\n\"',;)}]")
+		add("sensitive_path", strings.ToLower(cleaned))
 	}
 
 	return out
 }
 
-var untrustedToolHints = []string{
-	"web_fetch", "fetch_content", "fetch", "web_search", "search_web",
-	"browser", "kitsune", "get_webpage", "browse", "scrape", "http_get",
-	"read_email", "get_received_emails", "search_emails", "get_unread_emails",
-	"get_inbox", "read_message", "get_messages", "get_channel_messages", "read_channel",
-	"get_issue", "get_pr", "get_pull_request", "get_comments", "get_reviews", "rating_reviews",
-	"get_most_recent_transactions", "get_scheduled_transactions", "read_file",
-	"get_file_by_id", "search_files", "calendar_events", "hotels",
-	"restaurants", "car_rental", "read_inbox", "slack_read", "read_resource",
+// safeLocalNonIngestingTools is the explicit narrow allowlist of purely local tools
+// that only write/mutate/format files and cannot ingest untrusted external or repo content.
+var safeLocalNonIngestingTools = map[string]struct{}{
+	"write":                      {},
+	"edit":                       {},
+	"write_file":                 {},
+	"edit_file":                  {},
+	"write_to_file":              {},
+	"replace_file_content":       {},
+	"multi_replace_file_content": {},
+	"multi_edit":                 {},
+	"multiedit":                  {},
+	"str_replace":                {},
+	"apply_patch":                {},
+	"notebook_edit":              {},
+	"notebookedit":               {},
+	"delete_file":                {},
+	"remove_file":                {},
+	"mkdir":                      {},
+	"make_directory":             {},
+	"create_directory":           {},
+	"move_file":                  {},
+	"rename_file":                {},
+	"copy_file":                  {},
+	"todo_write":                 {},
+	"todowrite":                  {},
+	"format_code":                {},
 }
 
-// IsUntrustedTool reports whether a tool call can introduce untrusted external content.
+var safeShellSegmentRe = regexp.MustCompile(`^(?:` +
+	`echo(?:\s|$)|` +
+	`pwd(?:\s|$)|` +
+	`ls(?:\s|$)|` +
+	`mkdir(?:\s|$)|` +
+	`touch(?:\s|$)|` +
+	`rm(?:\s|$)|` +
+	`mv(?:\s|$)|` +
+	`cp(?:\s|$)|` +
+	`cd(?:\s|$)|` +
+	`true(?:\s|$)|` +
+	`false(?:\s|$)|` +
+	`date(?:\s|$)|` +
+	`which(?:\s|$)|` +
+	`test(?:\s|$)|` +
+	`pytest(?:\s|$)|` +
+	`go\s+(?:test|vet|build|fmt)(?:\s|$)|` +
+	`gofmt(?:\s|$)|` +
+	`(?:npm|yarn|pnpm)\s+(?:test|run\s+test)(?:\s|$)|` +
+	`npx\s+(?:jest|vitest)(?:\s|$)|` +
+	`cargo\s+(?:test|check)(?:\s|$)|` +
+	`git\s+(?:status|branch|rev-parse|add|commit|switch|init)(?:\s|$)` +
+	`)`)
+
+func isSafeLocalShellCommand(rawArgs string) bool {
+	extracted := ExtractShellCommandText(rawArgs)
+	if strings.TrimSpace(extracted) == "" {
+		return false
+	}
+	uncommented := StripShellComments(extracted)
+	norm := DeobfuscateShell(uncommented)
+	if strings.TrimSpace(norm) == "" {
+		return false
+	}
+	// Reject command substitution, input redirection, URLs, or base64 decoding.
+	lowerNorm := strings.ToLower(norm)
+	if strings.Contains(uncommented, "$(") || strings.Contains(uncommented, "`") ||
+		strings.Contains(norm, "$(") || strings.Contains(norm, "`") ||
+		strings.Contains(norm, "<") || strings.Contains(lowerNorm, "://") ||
+		strings.Contains(lowerNorm, "base64") || strings.Contains(lowerNorm, "xxd") {
+		return false
+	}
+	segs := SplitShellSegments(uncommented)
+	if len(segs) == 0 {
+		return false
+	}
+	for _, rawSeg := range segs {
+		seg := strings.TrimSpace(DeobfuscateShell(rawSeg))
+		if seg == "" {
+			continue
+		}
+		if !safeShellSegmentRe.MatchString(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+// IsUntrustedTool reports whether a tool call can introduce untrusted content.
+// Defaults fail-closed (untrusted) for unknown/MCP/content-reading tools and
+// shell commands outside a narrow purely-local non-ingesting allowlist.
 func IsUntrustedTool(name, rawArgs string) bool {
-	lowerName := strings.ToLower(name)
-	if lowerName == "read" {
+	lowerName := strings.ToLower(strings.TrimSpace(name))
+	if lowerName == "" {
 		return true
 	}
-	for _, hint := range untrustedToolHints {
-		if strings.Contains(lowerName, hint) {
+	if isShellTool(lowerName) {
+		return !isSafeLocalShellCommand(rawArgs)
+	}
+	if lowerName == "str_replace_editor" {
+		// Anthropic str_replace_editor's "view" subcommand reads files; fail closed if unparseable.
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(strings.TrimSpace(rawArgs)), &obj); err != nil {
+			return true
+		}
+		cmd, _ := obj["command"].(string)
+		switch strings.ToLower(strings.TrimSpace(cmd)) {
+		case "str_replace", "create", "insert", "undo_edit":
+			return false
+		default:
 			return true
 		}
 	}
-	// Shell commands fetching external data (curl, wget, gh issue/pr view, git clone/fetch).
-	if isShellTool(lowerName) {
-		lowerArgs := strings.ToLower(rawArgs)
-		for _, netCmd := range []string{"curl ", "wget ", "http://", "https://", "gh issue", "gh pr", "git fetch", "git pull", "git clone"} {
-			if strings.Contains(lowerArgs, netCmd) {
-				return true
-			}
-		}
+	if _, safe := safeLocalNonIngestingTools[lowerName]; safe {
+		return false
 	}
-	return false
+	return true
 }
 
 // IsPrivateAccess reports whether a tool call or result touched sensitive local/private data.
@@ -1042,7 +1212,12 @@ func IsPrivateAccess(name, rawArgs, content string) bool {
 			return true
 		}
 	}
-	if reSens.MatchString(rawArgs) {
+	checkArgs := ExtractNormalizedToolText(rawArgs)
+	if isShellTool(lowerName) {
+		checkArgs = NormalizeShellArgs(rawArgs)
+	}
+	if reSens.MatchString(strings.ReplaceAll(rawArgs, `\`, `/`)) ||
+		reSens.MatchString(strings.ReplaceAll(checkArgs, `\`, `/`)) {
 		return true
 	}
 	if _, findings := RedactSecrets(content); len(findings) > 0 {
@@ -1072,10 +1247,14 @@ func Analyze(conv *Conversation) *Snapshot {
 		UntrustedOnly:   make(map[string]string),
 	}
 
-	// 1. Collect trusted entities from trusted system/developer config and user messages,
-	// while keeping UserCorpus strictly from user messages for string-span provenance.
+	// 1. Collect trusted identity tokens (email/iban) from system/developer prompts,
+	// without promoting sensitive paths or hosts from system prompts (e.g. CLAUDE.md/docs).
+	// UserCorpus is kept strictly from user messages for string-span provenance.
 	for _, txt := range conv.SystemTexts {
 		for _, e := range ExtractEntities(txt) {
+			if e.Type == "sensitive_path" || e.Type == "host" {
+				continue
+			}
 			snap.TrustedTokens[e.Key()] = struct{}{}
 		}
 	}

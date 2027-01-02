@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/junyeong-nero/torii/internal/taint"
 )
 
 // Config defines user-customizable Torii policy rules loaded from ~/.config/torii/policy.json.
@@ -99,9 +102,24 @@ func ParseConfig(raw []byte) (Config, error) {
 	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, err
 	}
-	for project := range cfg.ProjectAllowHosts {
+	for project, hosts := range cfg.ProjectAllowHosts {
 		if !filepath.IsAbs(project) || filepath.Clean(project) != project {
 			return Config{}, fmt.Errorf("project_allow_hosts requires clean absolute paths: %q", project)
+		}
+		for _, h := range hosts {
+			if err := validateHostPattern(h); err != nil {
+				return Config{}, fmt.Errorf("project_allow_hosts[%q]: %w", project, err)
+			}
+		}
+	}
+	for _, h := range cfg.AllowHosts {
+		if err := validateHostPattern(h); err != nil {
+			return Config{}, fmt.Errorf("allow_hosts: %w", err)
+		}
+	}
+	for _, h := range cfg.DenyHosts {
+		if err := validateHostPattern(h); err != nil {
+			return Config{}, fmt.Errorf("deny_hosts: %w", err)
 		}
 	}
 	if m := strings.ToLower(strings.TrimSpace(cfg.Mode)); m != "" {
@@ -177,6 +195,9 @@ func AddScopedHost(path, host, project string) (added bool, err error) {
 	}
 	if h == "" {
 		return false, fmt.Errorf("empty host")
+	}
+	if err := validateHostPattern(h); err != nil {
+		return false, err
 	}
 
 	cfg, _, err := LoadConfig(p, false)
@@ -259,14 +280,88 @@ func SetModeInFile(path, mode string) error {
 	return nil
 }
 
-// matchHostPattern matches an exact host ("api.github.com") or wildcard subdomain ("*.internal.corp").
-func matchHostPattern(pattern, host string) bool {
+func isValidHostLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for i := 0; i < len(label); i++ {
+		c := label[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// validateHostPattern rejects schemes, ports, spaces/slashes, malformed hostnames,
+// and overly broad wildcards (e.g. "*", "*.", "*.com"); wildcard patterns require
+// at least two dot-separated labels after "*." (e.g. "*.example.com").
+func validateHostPattern(pattern string) error {
 	p := strings.ToLower(strings.TrimSpace(pattern))
-	h := strings.ToLower(strings.TrimSpace(host))
+	if p == "" {
+		return fmt.Errorf("invalid host pattern %q: empty", pattern)
+	}
+	if strings.Contains(p, "://") {
+		return fmt.Errorf("invalid host pattern %q: must not include URL scheme", pattern)
+	}
+	if strings.ContainsAny(p, " \t\r\n/\\?#[]") {
+		return fmt.Errorf("invalid host pattern %q: must not contain whitespace, slashes, or brackets", pattern)
+	}
+	if _, err := netip.ParseAddr(p); err == nil {
+		return nil
+	}
+	if strings.Contains(p, ":") {
+		return fmt.Errorf("invalid host pattern %q: must not include port", pattern)
+	}
+	trimmed := strings.TrimRight(p, ".")
+	if trimmed == "" {
+		return fmt.Errorf("invalid host pattern %q", pattern)
+	}
+	if strings.Contains(trimmed, "*") {
+		if !strings.HasPrefix(trimmed, "*.") {
+			return fmt.Errorf("invalid host pattern %q: wildcard must be a leading '*.domain.tld' prefix", pattern)
+		}
+		rest := strings.TrimPrefix(trimmed, "*.")
+		if rest == "" || strings.Contains(rest, "*") {
+			return fmt.Errorf("invalid host pattern %q: overly broad or malformed wildcard", pattern)
+		}
+		parts := strings.Split(rest, ".")
+		if len(parts) < 2 {
+			return fmt.Errorf("invalid host pattern %q: wildcard requires at least two labels (e.g. '*.example.com')", pattern)
+		}
+		for _, part := range parts {
+			if !isValidHostLabel(part) {
+				return fmt.Errorf("invalid host pattern %q: invalid label %q", pattern, part)
+			}
+		}
+		return nil
+	}
+	for _, part := range strings.Split(trimmed, ".") {
+		if !isValidHostLabel(part) {
+			return fmt.Errorf("invalid host pattern %q: invalid label %q", pattern, part)
+		}
+	}
+	return nil
+}
+
+// matchHostPattern matches an exact host ("api.github.com") or wildcard subdomain ("*.internal.corp"),
+// normalizing trailing dots and canonicalizing IP literals on both sides.
+func matchHostPattern(pattern, host string) bool {
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(pattern)), ".")
+	h := taint.NormalizeHost(host)
 	if p == "" || h == "" {
 		return false
 	}
+	if addr, err := netip.ParseAddr(p); err == nil {
+		p = addr.Unmap().String()
+	}
 	if strings.HasPrefix(p, "*.") {
+		if isOverlyBroadHostPattern(p) {
+			return false
+		}
 		suffix := p[1:] // ".internal.corp"
 		return len(h) > len(suffix) && strings.HasSuffix(h, suffix)
 	}
