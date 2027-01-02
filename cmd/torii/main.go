@@ -110,17 +110,22 @@ Wrapper flags (claude / codex / pi / agy):
 `)
 }
 
-func selectBroker(headless bool, mode string, wrappedChild bool) (approval.Broker, string) {
-	if headless {
-		return approval.DenyAllBroker{}, "deny"
-	}
+func normalizePromptMode(mode string) string {
 	m := strings.ToLower(strings.TrimSpace(mode))
 	if m == "" {
 		m = strings.ToLower(strings.TrimSpace(os.Getenv("TORII_PROMPT")))
 	}
 	if m == "" {
-		m = "auto"
+		return "auto"
 	}
+	return m
+}
+
+func selectBroker(headless bool, mode string, wrappedChild bool) (approval.Broker, string) {
+	if headless {
+		return approval.DenyAllBroker{}, "deny"
+	}
+	m := normalizePromptMode(mode)
 
 	switch m {
 	case "deny", "none", "headless":
@@ -137,13 +142,10 @@ func selectBroker(headless bool, mode string, wrappedChild bool) (approval.Broke
 		return approval.DenyAllBroker{}, "deny"
 	default: // "auto"
 		if wrappedChild {
-			// Wrapped full-screen TUI agents own /dev/tty in raw mode; prefer native macOS
-			// dialogs so Hold & Ask never collides with child keystrokes or screen state.
+			// Wrapped full-screen TUI agents own /dev/tty in raw mode; prefer out-of-band
+			// UI (native macOS dialog or Pi UI) and fail closed instead of contending on /dev/tty.
 			if d := approval.NewDialogBroker(); d != nil {
 				return d, "dialog"
-			}
-			if tty := approval.NewTTYBroker(); tty != nil {
-				return tty, "tty"
 			}
 			return approval.DenyAllBroker{}, "deny"
 		}
@@ -247,52 +249,85 @@ func runServe(args []string) error {
 	return err
 }
 
-func runWrappedAgent(kind string, agentArgs []string) error {
-	headless := false
-	verbose := os.Getenv("TORII_VERBOSE") != ""
-	upstream := ""
-	promptMode := ""
-	modeFlag := ""
-	policyPath := ""
-	auditPath := ""
+type wrappedAgentOptions struct {
+	headless   bool
+	verbose    bool
+	upstream   string
+	promptMode string
+	modeFlag   string
+	policyPath string
+	auditPath  string
+}
+
+func parseWrappedAgentArgs(agentArgs []string) (wrappedAgentOptions, []string, error) {
+	opts := wrappedAgentOptions{
+		verbose: os.Getenv("TORII_VERBOSE") != "",
+	}
 	var passthrough []string
 	for i := 0; i < len(agentArgs); i++ {
 		a := agentArgs[i]
+		if a == "--" {
+			passthrough = append(passthrough, agentArgs[i+1:]...)
+			break
+		}
 		switch {
 		case a == "--torii-headless":
-			headless = true
+			opts.headless = true
 		case a == "--torii-verbose":
-			verbose = true
-		case a == "--torii-mode" && i+1 < len(agentArgs):
-			modeFlag = agentArgs[i+1]
+			opts.verbose = true
+		case a == "--torii-mode":
+			if i+1 >= len(agentArgs) {
+				return opts, nil, fmt.Errorf("flag %s requires a value", a)
+			}
+			opts.modeFlag = agentArgs[i+1]
 			i++
 		case strings.HasPrefix(a, "--torii-mode="):
-			modeFlag = strings.TrimPrefix(a, "--torii-mode=")
-		case a == "--torii-prompt" && i+1 < len(agentArgs):
-			promptMode = agentArgs[i+1]
+			opts.modeFlag = strings.TrimPrefix(a, "--torii-mode=")
+		case a == "--torii-prompt":
+			if i+1 >= len(agentArgs) {
+				return opts, nil, fmt.Errorf("flag %s requires a value", a)
+			}
+			opts.promptMode = agentArgs[i+1]
 			i++
 		case strings.HasPrefix(a, "--torii-prompt="):
-			promptMode = strings.TrimPrefix(a, "--torii-prompt=")
-		case a == "--torii-policy" && i+1 < len(agentArgs):
-			policyPath = agentArgs[i+1]
+			opts.promptMode = strings.TrimPrefix(a, "--torii-prompt=")
+		case a == "--torii-policy":
+			if i+1 >= len(agentArgs) {
+				return opts, nil, fmt.Errorf("flag %s requires a value", a)
+			}
+			opts.policyPath = agentArgs[i+1]
 			i++
 		case strings.HasPrefix(a, "--torii-policy="):
-			policyPath = strings.TrimPrefix(a, "--torii-policy=")
-		case a == "--torii-audit-log" && i+1 < len(agentArgs):
-			auditPath = agentArgs[i+1]
+			opts.policyPath = strings.TrimPrefix(a, "--torii-policy=")
+		case a == "--torii-audit-log":
+			if i+1 >= len(agentArgs) {
+				return opts, nil, fmt.Errorf("flag %s requires a value", a)
+			}
+			opts.auditPath = agentArgs[i+1]
 			i++
 		case strings.HasPrefix(a, "--torii-audit-log="):
-			auditPath = strings.TrimPrefix(a, "--torii-audit-log=")
-		case a == "--torii-upstream" && i+1 < len(agentArgs):
-			upstream = agentArgs[i+1]
+			opts.auditPath = strings.TrimPrefix(a, "--torii-audit-log=")
+		case a == "--torii-upstream":
+			if i+1 >= len(agentArgs) {
+				return opts, nil, fmt.Errorf("flag %s requires a value", a)
+			}
+			opts.upstream = agentArgs[i+1]
 			i++
 		case strings.HasPrefix(a, "--torii-upstream="):
-			upstream = strings.TrimPrefix(a, "--torii-upstream=")
+			opts.upstream = strings.TrimPrefix(a, "--torii-upstream=")
 		default:
 			passthrough = append(passthrough, a)
 		}
 	}
-	return launchChild(kind, kind, passthrough, upstream, headless, verbose, promptMode, modeFlag, policyPath, auditPath)
+	return opts, passthrough, nil
+}
+
+func runWrappedAgent(kind string, agentArgs []string) error {
+	opts, passthrough, err := parseWrappedAgentArgs(agentArgs)
+	if err != nil {
+		return err
+	}
+	return launchChild(kind, kind, passthrough, opts.upstream, opts.headless, opts.verbose, opts.promptMode, opts.modeFlag, opts.policyPath, opts.auditPath)
 }
 
 func runWrap(args []string) error {
@@ -315,6 +350,11 @@ func runWrap(args []string) error {
 }
 
 func launchChild(kind, bin string, args []string, upstream string, headless, verbose bool, promptMode, modeFlag, policyPath, auditPath string) error {
+	if kind == "codex" {
+		if err := validateCodexArgs(args); err != nil {
+			return err
+		}
+	}
 	if kind == "agy" && upstream == "" {
 		if existing := strings.TrimSpace(os.Getenv("CLOUD_CODE_URL")); existing != "" {
 			upstream = existing
@@ -337,7 +377,8 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	}
 	stopWatching := eng.Watch()
 	defer stopWatching()
-	broker, activePrompt := selectBroker(headless, effectivePrompt, true)
+	promptSetting := normalizePromptMode(effectivePrompt)
+	broker, activePrompt := selectBroker(headless, promptSetting, true)
 
 	var piQueue *approval.QueueBroker
 	var piAuthToken string
@@ -348,10 +389,12 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 		}
 		piAuthToken = tok
 		piQueue = approval.NewQueueBroker(broker)
-		if !headless && activePrompt != "deny" && activePrompt != "tty" {
+		if !headless && promptSetting != "deny" && promptSetting != "none" && promptSetting != "headless" && promptSetting != "tty" {
 			broker = piQueue
 			activePrompt = "pi-tui+" + activePrompt
 		}
+	} else if !headless && promptSetting == "auto" && activePrompt == "deny" {
+		startupLogger.Printf("[torii ⛩️] no out-of-band approval UI available; failing closed on Hold & Ask prompts (run 'torii serve' in a separate pane, or pass '--torii-prompt tty' / '--torii-headless')")
 	}
 
 	lp, err := proxy.NewLLMProxy(store, eng, broker, upstream)
@@ -424,7 +467,9 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 		"OPENAI_BASE_URL":    openaiBase,
 		"CLOUD_CODE_URL":     cloudCodeBase,
 		"HTTPS_PROXY":        egressBase,
+		"https_proxy":        egressBase,
 		"HTTP_PROXY":         egressBase,
+		"http_proxy":         egressBase,
 		"NO_PROXY":           "127.0.0.1,localhost",
 		"no_proxy":           "127.0.0.1,localhost",
 	}
@@ -434,7 +479,11 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	case "agy":
 		// Run with an embedded language server so CLOUD_CODE_URL and HTTPS_PROXY apply
 		// to this session without attaching to an unproxied shared CLI server.
-		finalArgs = prepareAgyArgs(args)
+		var agyWarn string
+		finalArgs, agyWarn = prepareAgyArgsWithWarning(args)
+		if agyWarn != "" {
+			startupLogger.Printf("[torii ⛩️] warning: %s", agyWarn)
+		}
 	case "codex":
 		// Route both ChatGPT OAuth subscriptions and OpenAI API-key mode through Torii
 		// without modifying ~/.codex/config.toml.
@@ -471,26 +520,81 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	return cmd.Run()
 }
 
+func validateCodexArgs(args []string) error {
+	checkAssignment := func(flagName, assignment string) error {
+		key, _, hasEq := strings.Cut(assignment, "=")
+		if !hasEq {
+			return nil
+		}
+		k := strings.ToLower(strings.Trim(strings.TrimSpace(key), `"'`))
+		if k == "chatgpt_base_url" || k == "openai_base_url" ||
+			strings.HasSuffix(k, ".chatgpt_base_url") || strings.HasSuffix(k, ".openai_base_url") {
+			return fmt.Errorf("torii codex: overriding %s via %s is not allowed (use --torii-upstream instead)", k, flagName)
+		}
+		return nil
+	}
+
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		switch {
+		case a == "-c" || a == "--config":
+			if i+1 < len(args) {
+				if err := checkAssignment(a, args[i+1]); err != nil {
+					return err
+				}
+				i++
+			}
+		case strings.HasPrefix(a, "--config="):
+			if err := checkAssignment("--config", strings.TrimPrefix(a, "--config=")); err != nil {
+				return err
+			}
+		case strings.HasPrefix(a, "-c="):
+			if err := checkAssignment("-c", strings.TrimPrefix(a, "-c=")); err != nil {
+				return err
+			}
+		case len(a) > 2 && strings.HasPrefix(a, "-c"):
+			if err := checkAssignment("-c", a[2:]); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func prepareAgyArgs(args []string) []string {
+	out, _ := prepareAgyArgsWithWarning(args)
+	return out
+}
+
+func prepareAgyArgsWithWarning(args []string) ([]string, string) {
+	if len(args) > 0 && args[0] == "server" {
+		return args, ""
+	}
 	for _, a := range args {
 		if a == "--" {
 			break
 		}
-		if a == "--no-server" || a == "--server" ||
-			strings.HasPrefix(a, "--no-server=") || strings.HasPrefix(a, "--server=") {
-			return args
+		if a == "--no-server" {
+			return args, ""
 		}
-		if !strings.HasPrefix(a, "-") {
-			if a == "server" {
-				return args
+		if strings.HasPrefix(a, "--no-server=") {
+			val := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--no-server=")))
+			if val == "true" || val == "1" {
+				return args, ""
 			}
-			break
+			return args, fmt.Sprintf("agy flag %q disables embedded --no-server mode and may attach to a shared server outside Torii's proxy", a)
+		}
+		if a == "--server" || strings.HasPrefix(a, "--server=") {
+			return args, fmt.Sprintf("agy flag %q may attach to a shared server outside Torii's proxy", a)
 		}
 	}
 	out := make([]string, 0, len(args)+1)
 	out = append(out, "--no-server")
 	out = append(out, args...)
-	return out
+	return out, ""
 }
 
 func codexOAuthLoggedIn() bool {
@@ -566,20 +670,29 @@ func writePiProxyExtension(llmBase, authToken string) (string, error) {
   let polling = false;
   let contextSyncFailed = false;
 
+  const sanitizeUI = (s) =>
+    String(s ?? "")
+      .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g, "")
+      .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/\u009b[0-?]*[ -/]*[@-~]/g, "")
+      .replace(/\x1b[ -/]*[0-~]?/g, "")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "");
+
   const formatApprovalPrompt = (ev) => {
     const lines = [];
-    lines.push("⛩️ Torii Hold & Ask (" + (ev.kind || "guard") + ")");
-    lines.push((ev.kind === "egress" ? "Host: " : "Tool: ") + (ev.target || ""));
+    lines.push("⛩️ Torii Hold & Ask (" + sanitizeUI(ev.kind || "guard") + ")");
+    lines.push((ev.kind === "egress" ? "Host: " : "Tool: ") + sanitizeUI(ev.target || ""));
     if (Array.isArray(ev.detail)) {
       for (const f of ev.detail.slice(0, 3)) {
-        if (f && f.Label && f.Value) lines.push(f.Label + ": " + f.Value);
+        if (f && f.Label && f.Value) lines.push(sanitizeUI(f.Label) + ": " + sanitizeUI(f.Value));
       }
     }
-    if (ev.rule_id) lines.push("Rule: " + ev.rule_id);
+    if (ev.rule_id) lines.push("Rule: " + sanitizeUI(ev.rule_id));
     if (ev.source_tool && ev.entity) {
-      lines.push("From: " + ev.source_tool + " -> " + ev.entity);
+      lines.push("From: " + sanitizeUI(ev.source_tool) + " -> " + sanitizeUI(ev.entity));
     } else if (ev.reason) {
-      lines.push("Why: " + ev.reason);
+      lines.push("Why: " + sanitizeUI(ev.reason));
     }
     return lines.join("\n");
   };
@@ -594,11 +707,12 @@ func writePiProxyExtension(llmBase, authToken string) (string, error) {
     add("Deny", "deny");
     add("Allow Once", "allow_once");
     if (ev.host) {
-      add("Always Allow " + ev.host + " (policy.json)", "allow_always");
+      add("Always Allow " + sanitizeUI(ev.host) + " (policy.json)", "allow_always");
     }
     if (ev.entity) {
-      add("Trust " + ev.entity + " (this session)", "allow_session");
-      add("Always Deny " + ev.entity + " (this session)", "deny_session");
+      const safeEntity = sanitizeUI(ev.entity);
+      add("Trust " + safeEntity + " (this session)", "allow_session");
+      add("Always Deny " + safeEntity + " (this session)", "deny_session");
     }
     const timeoutMs = Math.max(5, Number(ev.timeout_sec) || 60) * 1000;
     const started = Date.now();
@@ -640,7 +754,7 @@ func writePiProxyExtension(llmBase, authToken string) (string, error) {
           const ev = await res.json();
           if (!ev || !ev.type) continue;
           if (ev.type === "notify" && ev.message) {
-            ctx.ui.notify(ev.message, ev.level || "warning");
+            ctx.ui.notify(sanitizeUI(ev.message), sanitizeUI(ev.level || "warning"));
           } else if (ev.type === "approval" && ev.id) {
             await handleApproval(ev, ctx);
           }
@@ -748,11 +862,18 @@ func writePiProxyExtension(llmBase, authToken string) (string, error) {
 	return f.Name(), nil
 }
 
+func isStrippedProxyBypassEnv(k string) bool {
+	return strings.EqualFold(k, "ALL_PROXY") || strings.EqualFold(k, "CGI_HTTP_PROXY")
+}
+
 func mergeEnv(base []string, overrides map[string]string) []string {
 	out := make([]string, 0, len(base)+len(overrides))
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
 		if _, replaced := overrides[k]; replaced {
+			continue
+		}
+		if isStrippedProxyBypassEnv(k) {
 			continue
 		}
 		out = append(out, kv)

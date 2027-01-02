@@ -144,6 +144,20 @@ func (l *Logger) Path() string {
 	return l.path
 }
 
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 || len(s) <= maxRunes {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxRunes {
+			return s[:i] + "..."
+		}
+		count++
+	}
+	return s
+}
+
 // Record writes a single Event as a JSONL line. Safe on a nil receiver.
 func (l *Logger) Record(ev Event) {
 	if l == nil || l.path == "" {
@@ -158,12 +172,24 @@ func (l *Logger) Record(ev Event) {
 	if ev.Timestamp.IsZero() {
 		ev.Timestamp = time.Now().UTC()
 	}
-	if len(ev.Detail) > 240 {
-		ev.Detail = ev.Detail[:240] + "..."
-	}
-	if len(ev.Reason) > 320 {
-		ev.Reason = ev.Reason[:320] + "..."
-	}
+	ev.InstanceID = truncateRunes(ev.InstanceID, 128)
+	ev.Agent = truncateRunes(ev.Agent, 128)
+	ev.Version = truncateRunes(ev.Version, 128)
+	ev.Project = truncateRunes(ev.Project, 256)
+	ev.ProjectID = truncateRunes(ev.ProjectID, 128)
+	ev.Mode = truncateRunes(ev.Mode, 64)
+	ev.Source = truncateRunes(ev.Source, 128)
+	ev.CallID = truncateRunes(ev.CallID, 256)
+	ev.DecisionSource = truncateRunes(ev.DecisionSource, 128)
+	ev.SessionID = truncateRunes(ev.SessionID, 256)
+	ev.Kind = truncateRunes(ev.Kind, 64)
+	ev.Action = truncateRunes(ev.Action, 64)
+	ev.RuleID = truncateRunes(ev.RuleID, 128)
+	ev.Target = truncateRunes(ev.Target, 512)
+	ev.Entity = truncateRunes(ev.Entity, 512)
+	ev.SourceTool = truncateRunes(ev.SourceTool, 256)
+	ev.Detail = truncateRunes(ev.Detail, 240)
+	ev.Reason = truncateRunes(ev.Reason, 320)
 	line, err := json.Marshal(ev)
 	if err != nil {
 		return
@@ -195,6 +221,9 @@ func ReadEvents(path string, filter Filter) ([]Event, error) {
 	defer f.Close()
 
 	var matched []Event
+	ringPos := 0
+	wrapped := false
+
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	for scanner.Scan() {
@@ -209,13 +238,26 @@ func ReadEvents(path string, filter Filter) ([]Event, error) {
 		if !matchesFilter(ev, filter) {
 			continue
 		}
-		matched = append(matched, ev)
+		if filter.Last > 0 {
+			if len(matched) < filter.Last {
+				matched = append(matched, ev)
+			} else {
+				matched[ringPos] = ev
+				ringPos = (ringPos + 1) % filter.Last
+				wrapped = true
+			}
+		} else {
+			matched = append(matched, ev)
+		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	if filter.Last > 0 && len(matched) > filter.Last {
-		matched = matched[len(matched)-filter.Last:]
+	if wrapped {
+		out := make([]Event, len(matched))
+		n := copy(out, matched[ringPos:])
+		copy(out[n:], matched[:ringPos])
+		matched = out
 	}
 	return matched, nil
 }

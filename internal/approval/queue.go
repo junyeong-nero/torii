@@ -66,13 +66,14 @@ func (q *QueueBroker) Notify(level, message string) {
 	if !q.HasSubscribers() {
 		return
 	}
+	level = SanitizeTerminal(level)
 	if level == "" {
 		level = "warning"
 	}
 	ev := UIEvent{
 		Type:    "notify",
 		Level:   level,
-		Message: message,
+		Message: SanitizeTerminal(message),
 	}
 	select {
 	case q.events <- ev:
@@ -164,17 +165,22 @@ func (q *QueueBroker) Approve(ctx context.Context, req Request) (Decision, error
 		q.mu.Unlock()
 	}()
 
+	details := SummarizeDetail(req.Detail)
+	for i := range details {
+		details[i].Label = SanitizeTerminal(details[i].Label)
+		details[i].Value = SanitizeTerminal(details[i].Value)
+	}
 	ev := UIEvent{
 		Type:       "approval",
 		ID:         id,
-		Kind:       req.Kind,
-		Target:     req.Target,
-		RuleID:     req.RuleID,
-		Reason:     req.Reason,
-		Entity:     req.Entity,
-		Host:       HostFromEntity(req.Entity),
-		SourceTool: req.SourceTool,
-		Detail:     SummarizeDetail(req.Detail),
+		Kind:       SanitizeTerminal(req.Kind),
+		Target:     SanitizeTerminal(req.Target),
+		RuleID:     SanitizeTerminal(req.RuleID),
+		Reason:     SanitizeTerminal(req.Reason),
+		Entity:     SanitizeTerminal(req.Entity),
+		Host:       SanitizeTerminal(HostFromEntity(req.Entity)),
+		SourceTool: SanitizeTerminal(req.SourceTool),
+		Detail:     details,
 		TimeoutSec: secs,
 	}
 

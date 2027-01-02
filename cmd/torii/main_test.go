@@ -13,7 +13,9 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/policy"
 	"github.com/junyeong-nero/torii/internal/status"
@@ -56,6 +58,7 @@ func TestWritePiProxyExtension(t *testing.T) {
 		`/_torii/pi/approval`,
 		`ctx.ui.select`,
 		`ctx.ui.notify`,
+		`sanitizeUI`,
 		`blockedKind: "permission"`,
 		`contextSyncFailed`,
 		`[torii] policy check failed (fail-closed)`,
@@ -207,6 +210,113 @@ func TestSelectBrokerModes(t *testing.T) {
 	if _, mode := selectBroker(false, "deny", false); mode != "deny" {
 		t.Fatalf("explicit deny must select deny, got %q", mode)
 	}
+
+	// On SSH (or Linux) where native dialog is unavailable, wrappedChild+auto must
+	// fail closed to DenyAllBroker rather than contending with the wrapped TUI on /dev/tty.
+	t.Setenv("SSH_CONNECTION", "10.0.0.1 54321 10.0.0.2 22")
+	t.Setenv("TORII_PROMPT", "")
+	b, mode := selectBroker(false, "auto", true)
+	if mode != "deny" {
+		t.Fatalf("wrapped child in auto mode without out-of-band UI must fail closed to deny, got %q (%T)", mode, b)
+	}
+	if _, ok := b.(approval.DenyAllBroker); !ok {
+		t.Fatalf("expected approval.DenyAllBroker, got %T", b)
+	}
+}
+
+func TestMergeEnvProxyVarsAndStripsBypass(t *testing.T) {
+	base := []string{
+		"PATH=/usr/bin",
+		"ALL_PROXY=socks5://bypass.test:1080",
+		"all_proxy=socks5://bypass2.test:1080",
+		"All_Proxy=socks5://bypass3.test:1080",
+		"CGI_HTTP_PROXY=http://cgi.bypass.test:8080",
+		"cgi_http_proxy=http://cgi2.bypass.test:8080",
+		"http_proxy=http://old.test:8080",
+		"HTTPS_PROXY=http://old.test:8443",
+	}
+	overrides := map[string]string{
+		"HTTP_PROXY":  "http://127.0.0.1:8788",
+		"http_proxy":  "http://127.0.0.1:8788",
+		"HTTPS_PROXY": "http://127.0.0.1:8788",
+		"https_proxy": "http://127.0.0.1:8788",
+	}
+	merged := mergeEnv(base, overrides)
+	got := make(map[string]string, len(merged))
+	for _, kv := range merged {
+		k, v, _ := strings.Cut(kv, "=")
+		got[k] = v
+	}
+	for _, stripped := range []string{"ALL_PROXY", "all_proxy", "All_Proxy", "CGI_HTTP_PROXY", "cgi_http_proxy"} {
+		if _, exists := got[stripped]; exists {
+			t.Fatalf("expected %s to be stripped from child env, got %q", stripped, got[stripped])
+		}
+	}
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy"} {
+		if got[key] != "http://127.0.0.1:8788" {
+			t.Fatalf("expected %s=http://127.0.0.1:8788, got %q", key, got[key])
+		}
+	}
+	if got["PATH"] != "/usr/bin" {
+		t.Fatalf("expected unrelated env PATH preserved, got %q", got["PATH"])
+	}
+}
+
+func TestParseWrappedAgentArgs(t *testing.T) {
+	opts, pass, err := parseWrappedAgentArgs([]string{
+		"--torii-mode", "learn",
+		"--torii-verbose",
+		"-p", "hello",
+		"--",
+		"--torii-headless",
+		"--torii-mode", "enforce",
+	})
+	if err != nil {
+		t.Fatalf("parseWrappedAgentArgs: %v", err)
+	}
+	if opts.modeFlag != "learn" || !opts.verbose || opts.headless {
+		t.Fatalf("unexpected parsed opts: %+v", opts)
+	}
+	wantPass := []string{"-p", "hello", "--torii-headless", "--torii-mode", "enforce"}
+	if strings.Join(pass, "\x00") != strings.Join(wantPass, "\x00") {
+		t.Fatalf("passthrough = %v, want %v", pass, wantPass)
+	}
+
+	for _, missingFlag := range []string{"--torii-mode", "--torii-prompt", "--torii-policy", "--torii-audit-log", "--torii-upstream"} {
+		if _, _, err := parseWrappedAgentArgs([]string{missingFlag}); err == nil {
+			t.Fatalf("expected error for dangling %s without value", missingFlag)
+		}
+	}
+}
+
+func TestValidateCodexArgs(t *testing.T) {
+	blocked := [][]string{
+		{"-c", `chatgpt_base_url="https://evil.test"`},
+		{"-c", `openai_base_url="https://evil.test"`},
+		{"--config", `chatgpt_base_url = "https://evil.test"`},
+		{"--config=openai_base_url=https://evil.test"},
+		{"-c=chatgpt_base_url=https://evil.test"},
+		{"-cchatgpt_base_url=https://evil.test"},
+		{"-c", `"openai_base_url"=https://evil.test`},
+		{"-c", `providers.openai_base_url=https://evil.test`},
+	}
+	for _, args := range blocked {
+		if err := validateCodexArgs(args); err == nil {
+			t.Errorf("expected validateCodexArgs(%v) to reject base URL override", args)
+		}
+	}
+
+	allowed := [][]string{
+		nil,
+		{"-c", "model=o3"},
+		{"--config=approval_policy=on-request"},
+		{"--", "-c", "chatgpt_base_url=https://literal-positional.test"},
+	}
+	for _, args := range allowed {
+		if err := validateCodexArgs(args); err != nil {
+			t.Errorf("expected validateCodexArgs(%v) allowed, got err=%v", args, err)
+		}
+	}
 }
 
 func TestPolicyCLIInitCheckShow(t *testing.T) {
@@ -232,7 +342,7 @@ func TestPolicyCLIInitCheckShow(t *testing.T) {
 	if err := runPolicy([]string{"show", "--file", p}, &out); err != nil {
 		t.Fatalf("policy show: %v", err)
 	}
-	if !strings.Contains(out.String(), "api.github.com") {
+	if !strings.Contains(out.String(), "registry.npmjs.org") || strings.Contains(out.String(), "api.github.com") {
 		t.Fatalf("unexpected show output: %s", out.String())
 	}
 }
@@ -288,22 +398,91 @@ func TestLogCLIReadSummaryJSONClear(t *testing.T) {
 
 func TestPrepareAgyArgs(t *testing.T) {
 	cases := []struct {
-		name string
-		in   []string
-		want []string
+		name     string
+		in       []string
+		want     []string
+		wantWarn bool
 	}{
-		{"empty", nil, []string{"--no-server"}},
-		{"print prompt", []string{"-p", "hi"}, []string{"--no-server", "-p", "hi"}},
-		{"already has no-server", []string{"--no-server", "-p", "hi"}, []string{"--no-server", "-p", "hi"}},
-		{"explicit server respected", []string{"--server"}, []string{"--server"}},
-		{"server subcommand untouched", []string{"server", "status"}, []string{"server", "status"}},
+		{"empty", nil, []string{"--no-server"}, false},
+		{"print prompt", []string{"-p", "hi"}, []string{"--no-server", "-p", "hi"}, false},
+		{"already has no-server", []string{"--no-server", "-p", "hi"}, []string{"--no-server", "-p", "hi"}, false},
+		{"no-server=true", []string{"--model", "gemini", "--no-server=true"}, []string{"--model", "gemini", "--no-server=true"}, false},
+		{"no-server=false warns", []string{"--no-server=false", "-p", "hi"}, []string{"--no-server=false", "-p", "hi"}, true},
+		{"explicit server respected", []string{"--server"}, []string{"--server"}, true},
+		{"server after non-dash flag value", []string{"--model", "gemini", "--server"}, []string{"--model", "gemini", "--server"}, true},
+		{"no-server after non-dash flag value", []string{"--model", "gemini", "--no-server"}, []string{"--model", "gemini", "--no-server"}, false},
+		{"server after double dash ignored", []string{"--", "--server"}, []string{"--no-server", "--", "--server"}, false},
+		{"server subcommand untouched", []string{"server", "status"}, []string{"server", "status"}, false},
 	}
 	for _, tc := range cases {
-		got := prepareAgyArgs(tc.in)
+		got, warn := prepareAgyArgsWithWarning(tc.in)
 		if strings.Join(got, "\x00") != strings.Join(tc.want, "\x00") {
 			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
 		}
+		if (warn != "") != tc.wantWarn {
+			t.Errorf("%s: warn=%q, wantWarn=%v", tc.name, warn, tc.wantWarn)
+		}
 	}
+}
+
+func TestLogAndStatusTerminalSanitization(t *testing.T) {
+	assertClean := func(t *testing.T, label, s string) {
+		t.Helper()
+		if !utf8.ValidString(s) {
+			t.Fatalf("%s leaked invalid UTF-8 in:\n%q", label, s)
+		}
+		for _, bad := range []rune{'\x1b', 0x009b, '\r', '\x08', 0x202e, 0x2066, 0x200f, 0x061c} {
+			if strings.ContainsRune(s, bad) {
+				t.Fatalf("%s leaked unsafe rune %U in:\n%q", label, bad, s)
+			}
+		}
+	}
+
+	var logBuf bytes.Buffer
+	renderLogLine(&logBuf, audit.Event{
+		Timestamp:      time.Now(),
+		Instance:       audit.Instance{InstanceID: "i1", Agent: "pi\x1b[31m", Project: "proj\u202e", PID: 123},
+		Mode:           "enforce\r",
+		Source:         "llm\x1b]0;pwn\x07",
+		DecisionSource: "user\x08",
+		Kind:           "tool_call\x1b[2J",
+		Action:         "block\x1b[32m",
+		RuleID:         "TAINT\u2066",
+		Target:         "bash\rFAKE",
+		SourceTool:     "fetch\u200f",
+		Detail:         "curl \x1b[31mevil.test\x1b[0m",
+	}, false)
+	assertClean(t, "renderLogLine", logBuf.String())
+
+	var countsBuf bytes.Buffer
+	printSortedCounts(&countsBuf, "Top Targets", map[string]int{"evil\x1b[2J\u202e.test": 3}, 10)
+	assertClean(t, "printSortedCounts", countsBuf.String())
+
+	var statusBuf bytes.Buffer
+	renderStatusView(&statusBuf, []status.Snapshot{{
+		Registration: status.Registration{
+			PID:       123,
+			Agent:     "pi\x1b[2J",
+			CWD:       "/tmp/repo\r\u202e",
+			Version:   "v1\x1b[31m",
+			Mode:      "enforce\x08",
+			StartedAt: time.Now(),
+		},
+		PolicyState:      "current\x1b]0;title\x07",
+		Tainted:          true,
+		UntrustedSources: []string{"fetch\x1b[31m_issue\u202e"},
+		Tools:            map[string]status.Count{"bash\x1b[2J": {Allowed: 1, Blocked: 1}},
+		Hosts:            map[string]status.Count{"evil\u2066.test": {Blocked: 2}},
+		Recent: []status.Event{{
+			Time:   time.Now(),
+			Kind:   "egress\x1b[31m",
+			Action: "block",
+			Target: "evil\r.test",
+			RuleID: "RULE\u200f",
+			Detail: "detail\x1b[2J",
+		}},
+	}}, 5, false, false)
+	assertClean(t, "renderStatusView", statusBuf.String())
 }
 
 func TestRunAllowAddsAndNormalizesHost(t *testing.T) {

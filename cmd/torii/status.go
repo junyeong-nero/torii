@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/audit"
 	"github.com/junyeong-nero/torii/internal/status"
 )
@@ -151,7 +152,11 @@ func renderStatusView(out io.Writer, snaps []status.Snapshot, recentLimit int, c
 		if s.Tainted {
 			label := "TAINTED"
 			if len(s.UntrustedSources) > 0 {
-				label += " (" + strings.Join(s.UntrustedSources, ", ") + ")"
+				cleanSources := make([]string, 0, len(s.UntrustedSources))
+				for _, src := range s.UntrustedSources {
+					cleanSources = append(cleanSources, approval.SanitizeTerminal(src))
+				}
+				label += " (" + strings.Join(cleanSources, ", ") + ")"
 			}
 			stateBadge = style("1;33", label)
 		}
@@ -162,7 +167,7 @@ func renderStatusView(out io.Writer, snaps []status.Snapshot, recentLimit int, c
 			dot = style("33", "●")
 		}
 
-		agentName := s.Agent
+		agentName := approval.SanitizeTerminal(s.Agent)
 		if agentName == "" {
 			agentName = "torii"
 		}
@@ -174,22 +179,25 @@ func renderStatusView(out io.Writer, snaps []status.Snapshot, recentLimit int, c
 			dot,
 			style("1;36", agentName),
 			style("2", fmt.Sprintf("pid=%d", s.PID)),
-			abbreviateHome(s.CWD),
+			approval.SanitizeTerminal(abbreviateHome(s.CWD)),
 			stateBadge,
 			modeBadge,
 			style("2", "up "+formatDurationShort(now.Sub(s.StartedAt))),
 		)
 
-		v := s.Version
+		v := approval.SanitizeTerminal(s.Version)
 		switch s.VersionState {
 		case "unknown":
 			v = "unknown (restart to refresh)"
 		case "mismatch":
-			v += " (mismatch: CLI " + version + ")"
+			v += " (mismatch: CLI " + approval.SanitizeTerminal(version) + ")"
 		}
-		fmt.Fprintf(out, "  version=%s  mode=%s  policy=%s", v, s.Mode, s.PolicyState)
-		if s.SavedMode != "" && s.SavedMode != s.Mode {
-			fmt.Fprintf(out, "  saved=%s", s.SavedMode)
+		mode := approval.SanitizeTerminal(s.Mode)
+		policyState := approval.SanitizeTerminal(s.PolicyState)
+		savedMode := approval.SanitizeTerminal(s.SavedMode)
+		fmt.Fprintf(out, "  version=%s  mode=%s  policy=%s", v, mode, policyState)
+		if savedMode != "" && savedMode != mode {
+			fmt.Fprintf(out, "  saved=%s", savedMode)
 		}
 		fmt.Fprintln(out)
 
@@ -228,12 +236,16 @@ func renderStatusView(out io.Writer, snaps []status.Snapshot, recentLimit int, c
 			for _, ev := range s.Recent[start:] {
 				ts := ev.Time.Local().Format("15:04:05")
 				badge := formatEventBadge(ev, style)
-				line := fmt.Sprintf("    %s  %-10s %-10s %s", style("2", ts), badge, ev.Kind, ev.Target)
-				if ev.RuleID != "" && (ev.Action == "block" || ev.Action == "deny_session" || ev.Action == "would_block" || ev.Kind == "poison") {
-					line += " " + style("2", "("+ev.RuleID+")")
+				kind := approval.SanitizeTerminal(ev.Kind)
+				target := approval.SanitizeTerminal(ev.Target)
+				ruleID := approval.SanitizeTerminal(ev.RuleID)
+				detail := approval.SanitizeTerminal(ev.Detail)
+				line := fmt.Sprintf("    %s  %-10s %-10s %s", style("2", ts), badge, kind, target)
+				if ruleID != "" && (ev.Action == "block" || ev.Action == "deny_session" || ev.Action == "would_block" || ev.Kind == "poison") {
+					line += " " + style("2", "("+ruleID+")")
 				}
-				if ev.Detail != "" {
-					line += "  " + style("2", ev.Detail)
+				if detail != "" {
+					line += "  " + style("2", detail)
 				}
 				fmt.Fprintln(out, line)
 			}
@@ -287,12 +299,13 @@ func formatCountSummary(m map[string]status.Count, limit int, style func(string,
 	}
 	parts := make([]string, 0, len(items)+1)
 	for _, it := range items {
+		name := approval.SanitizeTerminal(it.name)
 		if it.count.Blocked > 0 && it.count.Allowed > 0 {
-			parts = append(parts, fmt.Sprintf("%s(%d, %s)", it.name, it.count.Allowed, style("31", fmt.Sprintf("%d blocked", it.count.Blocked))))
+			parts = append(parts, fmt.Sprintf("%s(%d, %s)", name, it.count.Allowed, style("31", fmt.Sprintf("%d blocked", it.count.Blocked))))
 		} else if it.count.Blocked > 0 {
-			parts = append(parts, fmt.Sprintf("%s(%s)", it.name, style("31", fmt.Sprintf("%d blocked", it.count.Blocked))))
+			parts = append(parts, fmt.Sprintf("%s(%s)", name, style("31", fmt.Sprintf("%d blocked", it.count.Blocked))))
 		} else {
-			parts = append(parts, fmt.Sprintf("%s(%d)", it.name, it.count.Allowed))
+			parts = append(parts, fmt.Sprintf("%s(%d)", name, it.count.Allowed))
 		}
 	}
 	if extra > 0 {

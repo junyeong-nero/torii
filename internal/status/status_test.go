@@ -3,11 +3,13 @@ package status
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -105,5 +107,95 @@ func TestRegisterDiscoverAndStalePruning(t *testing.T) {
 	}
 	if _, err := os.Stat(stalePath); !os.IsNotExist(err) {
 		t.Fatalf("expected stale registration to be pruned, stat err=%v", err)
+	}
+}
+
+func TestValidateLoopbackAddrAndDiscoverHardening(t *testing.T) {
+	badAddrs := []string{
+		"",
+		"169.254.169.254:80",
+		"10.0.0.1:8080",
+		"8.8.8.8:443",
+		"evil.example:443",
+		"127.0.0.1:8080@evil.com",
+		"127.0.0.1:8080/extra",
+		"127.0.0.1:8080?x=1",
+		"127.0.0.1:8080#frag",
+		"127.0.0.1:0",
+		"127.0.0.1:70000",
+		"127.0.0.1:080",
+		"127.0.0.1",
+		"[::1%25lo0]:8080",
+		"127.0.0.1:8080 ",
+	}
+	for _, addr := range badAddrs {
+		if _, ok := validateLoopbackAddr(addr); ok {
+			t.Errorf("validateLoopbackAddr(%q) = ok, want rejected", addr)
+		}
+	}
+	for _, addr := range []string{"127.0.0.1:8787", "[::1]:8787", "localhost:8787"} {
+		if _, ok := validateLoopbackAddr(addr); !ok {
+			t.Errorf("validateLoopbackAddr(%q) = rejected, want ok", addr)
+		}
+	}
+
+	dir := t.TempDir()
+
+	// 1. Redirect target must never be followed.
+	var targetHits atomic.Int32
+	redirectTarget := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits.Add(1)
+		_ = json.NewEncoder(w).Encode(Snapshot{Registration: Registration{PID: os.Getpid(), Agent: "ssrf"}})
+	}))
+	defer redirectTarget.Close()
+
+	redirector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+	}))
+	defer redirector.Close()
+
+	// 2. Oversized >1 MiB body must be rejected cleanly.
+	hugeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"pid":1,"agent":"` + strings.Repeat("a", maxDiscoverBodySize+1024) + `"}`))
+	}))
+	defer hugeSrv.Close()
+
+	_ = os.WriteFile(filepath.Join(dir, "1.json"), []byte(`{"pid":`+fmt.Sprint(os.Getpid())+`,"llm_addr":"169.254.169.254:80"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "2.json"), []byte(`{"pid":`+fmt.Sprint(os.Getpid())+`,"llm_addr":"`+strings.TrimPrefix(redirector.URL, "http://")+`"}`), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "3.json"), []byte(`{"pid":`+fmt.Sprint(os.Getpid())+`,"llm_addr":"`+strings.TrimPrefix(hugeSrv.URL, "http://")+`"}`), 0o600)
+
+	snaps := Discover(context.Background(), dir)
+	if len(snaps) != 0 {
+		t.Fatalf("expected 0 snapshots from invalid/redirect/oversized servers, got %+v", snaps)
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("Discover followed HTTP redirect (%d hits)", targetHits.Load())
+	}
+}
+
+func TestTrackerCardinalityCapAndSanitization(t *testing.T) {
+	tr := NewTracker(Registration{PID: 1, Agent: "pi"})
+	for i := range maxTrackedKeys + 50 {
+		tr.RecordTool(fmt.Sprintf("tool-%d", i), "allow", "OK", fmt.Sprintf("detail \x1b[31m%d\x1b[0m\u202e", i))
+		tr.RecordEgress(fmt.Sprintf("host-%d.example:443", i), "block", "EGRESS_TAINTED_HOST")
+	}
+
+	snap := tr.Snapshot(nil)
+	if len(snap.Tools) != maxTrackedKeys+1 {
+		t.Fatalf("expected tools capped at %d, got %d", maxTrackedKeys+1, len(snap.Tools))
+	}
+	if snap.Tools[overflowKey].Allowed != 50 {
+		t.Fatalf("expected 50 overflow tool calls in %q, got %+v", overflowKey, snap.Tools[overflowKey])
+	}
+	if len(snap.Hosts) != maxTrackedKeys+1 {
+		t.Fatalf("expected hosts capped at %d, got %d", maxTrackedKeys+1, len(snap.Hosts))
+	}
+	if snap.Hosts[overflowKey].Blocked != 50 {
+		t.Fatalf("expected 50 overflow blocked hosts in %q, got %+v", overflowKey, snap.Hosts[overflowKey])
+	}
+	for _, ev := range snap.Recent {
+		if strings.Contains(ev.Detail, "\x1b") || strings.Contains(ev.Detail, "\u202e") {
+			t.Fatalf("unsanitized control/BiDi sequence in recent detail: %q", ev.Detail)
+		}
 	}
 }

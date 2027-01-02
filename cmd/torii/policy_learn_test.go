@@ -34,14 +34,31 @@ func learnTestFiles(t *testing.T, config string, events ...audit.Event) (string,
 
 func TestLearnHostCategory(t *testing.T) {
 	for category, hosts := range map[string][]string{
+		"paste / gist / tunnel (review carefully)": {
+			"gist.github.com", "gist.githubusercontent.com",
+			"pastebin.com", "hastebin.com", "dpaste.org", "ix.io", "sprunge.us",
+			"transfer.sh", "0x0.st",
+			"webhook.site", "abc.webhook.site", "requestbin.com", "pipedream.net", "e123.m.pipedream.net",
+			"ngrok.io", "abc.ngrok.io", "ngrok-free.app", "demo.ngrok-free.app",
+			"trycloudflare.com", "random.trycloudflare.com",
+		},
+		"multi-tenant / write-capable (review carefully)": {
+			"api.github.com", "github.com", "gitlab.com",
+			"raw.githubusercontent.com", "codeload.github.com",
+			"ghcr.io", "registry-1.docker.io",
+		},
+		"dev infra": {
+			"registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
+			"proxy.golang.org", "sum.golang.org", "crates.io", "index.crates.io", "static.crates.io",
+			"rubygems.org", "repo.maven.apache.org", "auth.docker.io", "production.cloudfront.docker.com",
+		},
+		"third-party SaaS": {
+			"pi.dev", "mcp.exa.ai",
+		},
 		"browser/background noise": {
 			"firefox-portal-detection.com", "firefox-settings-attachments.cdn.mozilla.net", "push.services.mozilla.com",
 			"incoming.telemetry.mozilla.org", "images.unsplash.com", "a0.muscache.com", "app.posthog.com",
 			"cdn.tailwindcss.com", "fonts.gstatic.com", "api.dicebear.com",
-		},
-		"dev infra": {
-			"pi.dev", "gist.github.com", "gist.githubusercontent.com", "auth.docker.io",
-			"production.cloudfront.docker.com", "mcp.exa.ai", "registry.npmjs.org", "pypi.org",
 		},
 		"unknown": {"evilgithub.com", "api.github.com.example.org", "nottelemetry.mozilla.org", "203.0.113.2"},
 	} {
@@ -93,7 +110,7 @@ func TestPolicyLearnInteractive(t *testing.T) {
 				t.Fatal(err)
 			}
 			text := strings.Join(strings.Fields(out.String()), " ")
-			if !strings.Contains(text, "1. z.test 2x [unknown] 2. api.github.com 1x [dev infra] 3. incoming.telemetry.mozilla.org 1x [browser/background noise]") {
+			if !strings.Contains(text, "1. z.test 2x [unknown] 2. api.github.com 1x [multi-tenant / write-capable (review carefully)] 3. incoming.telemetry.mozilla.org 1x [browser/background noise]") {
 				t.Fatalf("unexpected choices: %s", text)
 			}
 			_, preview, ok := strings.Cut(text, "Preview:")
@@ -243,5 +260,54 @@ func TestPolicyLearnExcludesDeniedAndUnsafeHosts(t *testing.T) {
 				t.Fatalf("unexpected policy: %+v, err=%v", cfg, err)
 			}
 		})
+	}
+}
+
+func TestPolicyLearnRejectsRawIPsAndUntrustedProvenanceApply(t *testing.T) {
+	// 1. Raw IP literals (loopback, RFC1918, cloud metadata, unspecified, IPv6, shorthand) must never be suggested.
+	for _, rawIP := range []string{
+		"127.0.0.1", "127.0.0.1:8080", "169.254.169.254", "169.254.169.254:80",
+		"10.0.0.1", "192.168.1.1", "172.16.0.1", "0.0.0.0", "203.0.113.5",
+		"::1", "[::1]:443", "::ffff:169.254.169.254", "127.1", "2130706433", "0177.0.0.1", "localhost",
+	} {
+		if got := normalizeLearnHost(rawIP); got != "" {
+			t.Errorf("normalizeLearnHost(%q) = %q, want empty", rawIP, got)
+		}
+	}
+
+	// 2. Events with untrusted provenance (ev.SourceTool != "") must NOT be auto-applied via --apply,
+	// while clean hosts are applied, and interactive review displays the untrusted provenance warning.
+	path, logPath := learnTestFiles(t, `{"mode":"learn"}`,
+		audit.Event{Kind: "egress", Action: "would_block", Target: "169.254.169.254:80"},
+		audit.Event{Kind: "egress", Action: "would_block", Target: "127.0.0.1:8080"},
+		audit.Event{Kind: "egress", Action: "would_block", Target: "10.0.0.5:443"},
+		audit.Event{Kind: "egress", Action: "would_block", Target: "attacker.example:443", SourceTool: "fetch_issue"},
+		audit.Event{Kind: "egress", Action: "would_block", Target: "registry.npmjs.org:443"},
+	)
+
+	var applyOut bytes.Buffer
+	if err := runPolicy([]string{"learn", "--apply", "--file", path, "--audit-log", logPath}, &applyOut); err != nil {
+		t.Fatalf("policy learn --apply: %v", err)
+	}
+	if !strings.Contains(applyOut.String(), "Skipped 1 host(s) with untrusted provenance") ||
+		!strings.Contains(applyOut.String(), "[untrusted provenance from fetch_issue]") {
+		t.Fatalf("expected skipped untrusted provenance notice, got:\n%s", applyOut.String())
+	}
+	cfg, _, err := policy.LoadConfig(path, true)
+	if err != nil {
+		t.Fatalf("LoadConfig: %v", err)
+	}
+	if !slices.Equal(cfg.AllowHosts, []string{"registry.npmjs.org"}) {
+		t.Fatalf("expected only clean host applied, got allow_hosts=%v", cfg.AllowHosts)
+	}
+
+	// Interactive mode shows the untrusted provenance host with an explicit warning label.
+	var interOut bytes.Buffer
+	if err := runPolicyWithInput([]string{"learn", "-i", "--file", path, "--audit-log", logPath}, strings.NewReader("\n"), &interOut); err != nil {
+		t.Fatalf("policy learn -i: %v", err)
+	}
+	if !strings.Contains(interOut.String(), "attacker.example") ||
+		!strings.Contains(interOut.String(), "[untrusted provenance from fetch_issue]") {
+		t.Fatalf("expected interactive provenance warning, got:\n%s", interOut.String())
 	}
 }

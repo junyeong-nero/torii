@@ -4,20 +4,29 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
 
-const maxRecentEvents = 30
+const (
+	maxRecentEvents     = 30
+	maxTrackedKeys      = 256
+	overflowKey         = "(other)"
+	maxDiscoverBodySize = 1 << 20 // 1 MiB
+)
 
 // Event captures one recent traffic or enforcement observation in memory.
 type Event struct {
@@ -114,6 +123,19 @@ func (t *Tracker) pushEventLocked(ev Event) {
 	t.recent = append(t.recent, ev)
 }
 
+func recordCountLocked(m map[string]Count, key string, blocked bool) {
+	if _, exists := m[key]; !exists && len(m) >= maxTrackedKeys {
+		key = overflowKey
+	}
+	c := m[key]
+	if blocked {
+		c.Blocked++
+	} else {
+		c.Allowed++
+	}
+	m[key] = c
+}
+
 // RecordLLM records an LLM API request forwarded through the HTTP reverse proxy.
 func (t *Tracker) RecordLLM(host, path string) {
 	if t == nil {
@@ -125,9 +147,7 @@ func (t *Tracker) RecordLLM(host, path string) {
 	t.llmRequests++
 	h := normalizeHost(host)
 	if h != "" {
-		c := t.hosts[h]
-		c.Allowed++
-		t.hosts[h] = c
+		recordCountLocked(t.hosts, h, false)
 	}
 	t.pushEventLocked(Event{
 		Kind:   "llm",
@@ -162,18 +182,16 @@ func (t *Tracker) RecordTool(name, action, ruleID, detail string) {
 	if name == "" {
 		name = "unknown"
 	}
-	c := t.tools[name]
-	if isBlockedAction(action) {
+	blocked := isBlockedAction(action)
+	if blocked {
 		t.toolsBlocked++
-		c.Blocked++
 	} else {
 		t.toolsAllowed++
-		c.Allowed++
 		if action == "would_block" {
 			t.wouldBlock++
 		}
 	}
-	t.tools[name] = c
+	recordCountLocked(t.tools, name, blocked)
 	t.pushEventLocked(Event{
 		Kind:   "tool_call",
 		Action: action,
@@ -191,18 +209,16 @@ func (t *Tracker) RecordEgress(target, action, ruleID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	h := normalizeHost(target)
-	c := t.hosts[h]
-	if isBlockedAction(action) {
+	blocked := isBlockedAction(action)
+	if blocked {
 		t.egressBlocked++
-		c.Blocked++
 	} else {
 		t.egressAllowed++
-		c.Allowed++
 		if action == "would_block" {
 			t.wouldBlock++
 		}
 	}
-	t.hosts[h] = c
+	recordCountLocked(t.hosts, h, blocked)
 	t.pushEventLocked(Event{
 		Kind:   "egress",
 		Action: action,
@@ -295,7 +311,7 @@ func normalizeHost(target string) string {
 }
 
 func truncate(s string, maxLen int) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	s = strings.TrimSpace(approval.SanitizeTerminal(s))
 	runes := []rune(s)
 	if len(runes) > maxLen {
 		return string(runes[:maxLen-1]) + "…"
@@ -335,15 +351,61 @@ func Register(dir string, reg Registration) (func(), error) {
 	if err != nil {
 		return func() {}, err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	f, err := os.CreateTemp(dir, ".torii-*.tmp")
+	if err != nil {
+		return func() {}, err
+	}
+	tmp := f.Name()
+	cleanupTmp := func() { _ = os.Remove(tmp) }
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanupTmp()
+		return func() {}, err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanupTmp()
+		return func() {}, err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanupTmp()
+		return func() {}, err
+	}
+	if err := f.Close(); err != nil {
+		cleanupTmp()
 		return func() {}, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
+		cleanupTmp()
 		return func() {}, err
 	}
 	return func() { _ = os.Remove(path) }, nil
+}
+
+// validateLoopbackAddr ensures a session registration address is strictly a
+// loopback host:port (127.0.0.1, ::1, or exact "localhost") with a valid TCP port,
+// preventing SSRF via tampered registration JSON files.
+func validateLoopbackAddr(raw string) (string, bool) {
+	if raw == "" || strings.ContainsAny(raw, "/?#@\\ \t\r\n") {
+		return "", false
+	}
+	host, portStr, err := net.SplitHostPort(raw)
+	if err != nil || host == "" || portStr == "" {
+		return "", false
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 || strconv.Itoa(port) != portStr {
+		return "", false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return net.JoinHostPort("localhost", portStr), true
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.Zone() != "" || !ip.IsLoopback() {
+		return "", false
+	}
+	return net.JoinHostPort(ip.Unmap().String(), portStr), true
 }
 
 // Discover scans dir for active Torii session files, queries each live proxy's
@@ -358,7 +420,12 @@ func Discover(ctx context.Context, dir string) []Snapshot {
 		return nil
 	}
 
-	client := &http.Client{Timeout: 400 * time.Millisecond}
+	client := &http.Client{
+		Timeout: 400 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	var out []Snapshot
 	for _, ent := range entries {
 		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
@@ -374,9 +441,13 @@ func Discover(ctx context.Context, dir string) []Snapshot {
 			_ = os.Remove(fullPath)
 			continue
 		}
+		addr, ok := validateLoopbackAddr(reg.LLMAddr)
+		if !ok {
+			continue
+		}
 
 		// Client.Timeout covers the response body as well as the headers.
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+reg.LLMAddr+"/_torii/status", nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/_torii/status", nil)
 		if err != nil {
 			continue
 		}
@@ -387,8 +458,12 @@ func Discover(ctx context.Context, dir string) []Snapshot {
 			}
 			continue
 		}
+		if resp.StatusCode != http.StatusOK {
+			resp.Body.Close()
+			continue
+		}
 		var snap Snapshot
-		decErr := json.NewDecoder(resp.Body).Decode(&snap)
+		decErr := json.NewDecoder(io.LimitReader(resp.Body, maxDiscoverBodySize)).Decode(&snap)
 		resp.Body.Close()
 		if decErr != nil {
 			continue

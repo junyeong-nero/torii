@@ -197,39 +197,50 @@ func renderLogLine(out io.Writer, ev audit.Event, color bool) {
 		boldStart, boldEnd = "\x1b[1m", "\x1b[0m"
 	}
 
+	kind := approval.SanitizeTerminal(ev.Kind)
+	ruleID := approval.SanitizeTerminal(ev.RuleID)
+	target := approval.SanitizeTerminal(ev.Target)
+
 	fmt.Fprintf(out, "%s%s%s  %s  %-9s  %-26s  %s%s%s",
 		dimStart, ts, dimEnd,
 		badge,
-		ev.Kind,
-		ev.RuleID,
-		boldStart, ev.Target, boldEnd,
+		kind,
+		ruleID,
+		boldStart, target, boldEnd,
 	)
 	if ev.InstanceID != "" {
-		fmt.Fprintf(out, "  [%s/%s pid=%d %s %s]", ev.Agent, ev.Project, ev.PID, ev.Mode, ev.Source)
+		fmt.Fprintf(out, "  [%s/%s pid=%d %s %s]",
+			approval.SanitizeTerminal(ev.Agent),
+			approval.SanitizeTerminal(ev.Project),
+			ev.PID,
+			approval.SanitizeTerminal(ev.Mode),
+			approval.SanitizeTerminal(ev.Source),
+		)
 	}
 	if ev.DecisionSource != "" {
-		fmt.Fprintf(out, "  %s", ev.DecisionSource)
+		fmt.Fprintf(out, "  %s", approval.SanitizeTerminal(ev.DecisionSource))
 		if ev.ApprovalLatencyMS != nil {
 			fmt.Fprintf(out, " (%dms)", *ev.ApprovalLatencyMS)
 		}
 	}
 	if ev.SourceTool != "" {
-		fmt.Fprintf(out, "  %s(from %s)%s", dimStart, ev.SourceTool, dimEnd)
+		fmt.Fprintf(out, "  %s(from %s)%s", dimStart, approval.SanitizeTerminal(ev.SourceTool), dimEnd)
 	}
 	fmt.Fprintln(out)
 	if ev.Detail != "" {
-		fmt.Fprintf(out, "                     %sdetail:%s %s\n", dimStart, dimEnd, ev.Detail)
+		fmt.Fprintf(out, "                     %sdetail:%s %s\n", dimStart, dimEnd, approval.SanitizeTerminal(ev.Detail))
 	} else if ev.Reason != "" {
-		fmt.Fprintf(out, "                     %sreason:%s %s\n", dimStart, dimEnd, ev.Reason)
+		fmt.Fprintf(out, "                     %sreason:%s %s\n", dimStart, dimEnd, approval.SanitizeTerminal(ev.Reason))
 	}
 }
 
 func formatActionBadge(action string, color bool) string {
-	label := fmt.Sprintf("%-13s", strings.ToUpper(action))
+	clean := approval.SanitizeTerminal(action)
+	label := fmt.Sprintf("%-13s", strings.ToUpper(clean))
 	if !color {
 		return "[" + strings.TrimSpace(label) + "]" + strings.Repeat(" ", max(0, 13-len(strings.TrimSpace(label))))
 	}
-	switch strings.ToLower(action) {
+	switch strings.ToLower(clean) {
 	case "block", "deny_session":
 		return "\x1b[1;31m" + label + "\x1b[0m"
 	case "would_block":
@@ -279,7 +290,7 @@ func printSortedCounts(out io.Writer, title string, counts map[string]int, maxIt
 		if i >= maxItems {
 			break
 		}
-		fmt.Fprintf(out, "  %-28s %d\n", it.k, it.v)
+		fmt.Fprintf(out, "  %-28s %d\n", approval.SanitizeTerminal(it.k), it.v)
 	}
 }
 
@@ -431,9 +442,17 @@ type learnOptions struct {
 }
 
 type learnedHost struct {
-	name  string
-	count int
-	hint  string
+	name        string
+	count       int
+	hint        string
+	sourceTools []string
+}
+
+func formatProvenanceWarning(tools []string) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	return "  [untrusted provenance from " + strings.Join(tools, ", ") + "]"
 }
 
 func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reader, out io.Writer) error {
@@ -471,6 +490,7 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 
 	deniedHosts := make(map[string]bool)
 	hostCounts := make(map[string]int)
+	hostSources := make(map[string]map[string]struct{})
 	otherRuleCounts := make(map[string]int)
 	totalInspected := 0
 
@@ -500,6 +520,12 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 		if isExplicitHostDenial(ev) {
 			deniedHosts[host] = true
 		}
+		if src := strings.TrimSpace(approval.SanitizeTerminal(ev.SourceTool)); src != "" {
+			if hostSources[host] == nil {
+				hostSources[host] = make(map[string]struct{})
+			}
+			hostSources[host][src] = struct{}{}
+		}
 		hostCounts[host]++
 	}
 
@@ -509,7 +535,12 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 		if deniedHosts[h] || eng.EvalEgress(nil, h).RuleID != "EGRESS_NO_SESSION" {
 			continue
 		}
-		hosts = append(hosts, learnedHost{name: h, count: c})
+		var srcs []string
+		for src := range hostSources[h] {
+			srcs = append(srcs, src)
+		}
+		sort.Strings(srcs)
+		hosts = append(hosts, learnedHost{name: h, count: c, sourceTools: srcs})
 	}
 	sort.Slice(hosts, func(i, j int) bool {
 		if hosts[i].count != hosts[j].count {
@@ -529,7 +560,7 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 	} else if !opts.interactive {
 		fmt.Fprintln(out, "\nSuggested allow_hosts:")
 		for _, it := range hosts {
-			fmt.Fprintf(out, "  %-32s %dx%s\n", it.name, it.count, it.hint)
+			fmt.Fprintf(out, "  %-32s %dx%s%s\n", it.name, it.count, it.hint, formatProvenanceWarning(it.sourceTools))
 		}
 	}
 
@@ -546,6 +577,24 @@ func runPolicyLearn(policyPath, auditFlag string, opts learnOptions, in io.Reade
 			if err != nil || len(hosts) == 0 {
 				return err
 			}
+		} else {
+			// Bulk --apply must never silently allowlist hosts introduced via untrusted tool provenance.
+			var cleanHosts []learnedHost
+			var skippedUntrusted []learnedHost
+			for _, it := range hosts {
+				if len(it.sourceTools) > 0 {
+					skippedUntrusted = append(skippedUntrusted, it)
+					continue
+				}
+				cleanHosts = append(cleanHosts, it)
+			}
+			if len(skippedUntrusted) > 0 {
+				fmt.Fprintf(out, "\nSkipped %d host(s) with untrusted provenance (review interactively with `torii policy learn -i`):\n", len(skippedUntrusted))
+				for _, it := range skippedUntrusted {
+					fmt.Fprintf(out, "  %-32s%s\n", it.name, formatProvenanceWarning(it.sourceTools))
+				}
+			}
+			hosts = cleanHosts
 		}
 		addedCount := 0
 		for _, it := range hosts {

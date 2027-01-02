@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -236,12 +237,29 @@ func SummarizeDetail(raw string) []DetailField {
 
 	var obj map[string]any
 	if err := json.Unmarshal([]byte(raw), &obj); err == nil && len(obj) > 0 {
-		lowerObj := make(map[string]any, len(obj))
-		for k, v := range obj {
-			lk := strings.ToLower(k)
-			if _, exists := lowerObj[lk]; !exists {
-				lowerObj[lk] = v
+		// Sort keys deterministically with exact-lowercase keys prioritized ahead of
+		// mixed-case variants so case-variant duplicate JSON keys never randomly hide a value.
+		keys := make([]string, 0, len(obj))
+		for k := range obj {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			li, lj := strings.ToLower(keys[i]), strings.ToLower(keys[j])
+			if li != lj {
+				return li < lj
 			}
+			iExact := keys[i] == li
+			jExact := keys[j] == lj
+			if iExact != jExact {
+				return iExact
+			}
+			return keys[i] < keys[j]
+		})
+
+		lowerObj := make(map[string][]any, len(obj))
+		for _, k := range keys {
+			lk := strings.ToLower(k)
+			lowerObj[lk] = append(lowerObj[lk], obj[k])
 		}
 		priority := []struct {
 			key   string
@@ -269,17 +287,22 @@ func SummarizeDetail(raw string) []DetailField {
 		}
 		var fields []DetailField
 		for _, p := range priority {
-			v, ok := lowerObj[p.key]
-			if !ok || v == nil {
+			vals, ok := lowerObj[p.key]
+			if !ok {
 				continue
 			}
-			s := formatAnyValue(v, 140)
-			if s == "" {
-				continue
-			}
-			fields = append(fields, DetailField{Label: p.label, Value: s})
-			if len(fields) >= 4 {
-				return fields
+			for _, v := range vals {
+				if v == nil {
+					continue
+				}
+				s := formatAnyValue(v, 180)
+				if s == "" {
+					continue
+				}
+				fields = append(fields, DetailField{Label: p.label, Value: s})
+				if len(fields) >= 4 {
+					return fields
+				}
 			}
 		}
 		if len(fields) > 0 {
@@ -287,7 +310,7 @@ func SummarizeDetail(raw string) []DetailField {
 		}
 	}
 
-	return []DetailField{{Label: "Args", Value: truncateSingleLine(raw, 160)}}
+	return []DetailField{{Label: "Args", Value: truncateSingleLine(raw, 180)}}
 }
 
 func formatAnyValue(v any, maxLen int) string {
@@ -312,16 +335,21 @@ func formatAnyValue(v any, maxLen int) string {
 	return truncateSingleLine(string(b), maxLen)
 }
 
-func truncateSingleLine(s string, maxLen int) string {
-	s = strings.TrimSpace(s)
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\n", " ↵ ")
-	s = strings.ReplaceAll(s, "\t", " ")
+// truncateSingleLine sanitizes terminal control sequences and preserves both the
+// head and tail of long strings so benign prefixes cannot hide malicious suffixes.
+func truncateSingleLine(s string, maxRunes int) string {
+	s = strings.TrimSpace(sanitizeTerminal(s, " ↵ "))
 	runes := []rune(s)
-	if len(runes) > maxLen {
-		return string(runes[:maxLen-1]) + "…"
+	if maxRunes <= 0 || len(runes) <= maxRunes {
+		return s
 	}
-	return s
+	if maxRunes < 20 {
+		return string(runes[:maxRunes-1]) + "…"
+	}
+	head := maxRunes / 2
+	tail := maxRunes - head
+	omitted := len(runes) - head - tail
+	return fmt.Sprintf("%s … [%d truncated] … %s", string(runes[:head]), omitted, string(runes[len(runes)-tail:]))
 }
 
 // FormatProvenance returns a concise provenance line for cards and dialogs.
@@ -330,22 +358,44 @@ func FormatProvenance(req Request, unicodeArrow bool) string {
 	if unicodeArrow {
 		arrow = "─▶"
 	}
-	if req.SourceTool != "" && req.Entity != "" {
-		return fmt.Sprintf("untrusted tool %q %s %s", req.SourceTool, arrow, req.Entity)
+	src := SanitizeTerminal(req.SourceTool)
+	ent := SanitizeTerminal(req.Entity)
+	reason := SanitizeTerminal(req.Reason)
+	if src != "" && ent != "" {
+		return fmt.Sprintf("untrusted tool %q %s %s", src, arrow, ent)
 	}
-	if req.Entity != "" {
-		return fmt.Sprintf("%s (%s)", req.Entity, req.Reason)
+	if ent != "" {
+		return fmt.Sprintf("%s (%s)", ent, reason)
 	}
-	return req.Reason
+	return reason
+}
+
+type ttyLineResult struct {
+	line string
+	err  error
+}
+
+type ttyReadCommand struct {
+	resetTTY bool
 }
 
 // TTYBroker prompts the developer interactively on a terminal with an ANSI card.
+// A single owned reader goroutine services all reads so timed-out prompts never
+// leak goroutines or race on bufio.Reader.
 type TTYBroker struct {
-	mu      sync.Mutex
-	reader  *bufio.Reader
-	out     io.Writer
-	Color   bool
-	Timeout time.Duration
+	mu            sync.Mutex
+	ttyFile       *os.File
+	ownsTTY       bool
+	reader        *bufio.Reader
+	out           io.Writer
+	Color         bool
+	Timeout       time.Duration
+	readerStarted bool
+	inFlight      bool
+	closed        bool
+	readReq       chan ttyReadCommand
+	readRes       chan ttyLineResult
+	done          chan struct{}
 }
 
 // NewTTYBroker tries to open /dev/tty so prompts do not collide with redirected stdio;
@@ -355,7 +405,13 @@ func NewTTYBroker() *TTYBroker {
 	if err != nil {
 		return nil
 	}
+	var ttyFile *os.File
+	if isTTYFile(f) {
+		ttyFile = f
+	}
 	return &TTYBroker{
+		ttyFile: ttyFile,
+		ownsTTY: true,
 		reader:  bufio.NewReader(f),
 		out:     f,
 		Color:   os.Getenv("NO_COLOR") == "",
@@ -365,7 +421,12 @@ func NewTTYBroker() *TTYBroker {
 
 // NewStreamBroker creates an interactive broker backed by custom streams (for tests/demos).
 func NewStreamBroker(in io.Reader, out io.Writer) *TTYBroker {
+	var ttyFile *os.File
+	if f, ok := in.(*os.File); ok && isTTYFile(f) {
+		ttyFile = f
+	}
 	return &TTYBroker{
+		ttyFile: ttyFile,
 		reader:  bufio.NewReader(in),
 		out:     out,
 		Color:   false,
@@ -373,12 +434,82 @@ func NewStreamBroker(in io.Reader, out io.Writer) *TTYBroker {
 	}
 }
 
+// Close releases the underlying reader goroutine and /dev/tty file descriptor if owned.
+func (b *TTYBroker) Close() error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return nil
+	}
+	b.closed = true
+	if b.done != nil {
+		close(b.done)
+	}
+	if b.ownsTTY && b.ttyFile != nil {
+		return b.ttyFile.Close()
+	}
+	return nil
+}
+
+func (b *TTYBroker) startReaderLocked() {
+	if b.readerStarted {
+		return
+	}
+	b.readerStarted = true
+	b.readReq = make(chan ttyReadCommand, 1)
+	b.readRes = make(chan ttyLineResult, 1)
+	b.done = make(chan struct{})
+
+	reader := b.reader
+	ttyFile := b.ttyFile
+	reqCh := b.readReq
+	resCh := b.readRes
+	doneCh := b.done
+
+	go func() {
+		for {
+			select {
+			case <-doneCh:
+				return
+			case cmd := <-reqCh:
+				if cmd.resetTTY && ttyFile != nil {
+					reader.Reset(ttyFile)
+				}
+				line, err := reader.ReadString('\n')
+				select {
+				case resCh <- ttyLineResult{line: line, err: err}:
+				case <-doneCh:
+					return
+				}
+			}
+		}
+	}()
+}
+
 func (b *TTYBroker) Approve(ctx context.Context, req Request) (Decision, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if b.reader == nil || b.out == nil {
+	if b.closed || b.reader == nil || b.out == nil {
 		return DecisionDeny, ErrUnavailable
+	}
+	b.startReaderLocked()
+
+	// Discard any late line that arrived after a previous timed-out or canceled prompt.
+	if b.inFlight {
+		select {
+		case <-b.readRes:
+			b.inFlight = false
+		default:
+		}
+	}
+	// Discard unread kernel TTY input before rendering the prompt so prior keystrokes
+	// cannot accidentally approve a subsequent prompt.
+	if b.ttyFile != nil {
+		flushTTYInput(b.ttyFile)
 	}
 
 	timeout := req.Timeout
@@ -394,15 +525,10 @@ func (b *TTYBroker) Approve(ctx context.Context, req Request) (Decision, error) 
 
 	b.renderCard(req, timeout)
 
-	type lineResult struct {
-		line string
-		err  error
+	if !b.inFlight {
+		b.inFlight = true
+		b.readReq <- ttyReadCommand{resetTTY: b.ttyFile != nil}
 	}
-	ch := make(chan lineResult, 1)
-	go func() {
-		line, err := b.reader.ReadString('\n')
-		ch <- lineResult{line: line, err: err}
-	}()
 
 	select {
 	case <-waitCtx.Done():
@@ -412,7 +538,8 @@ func (b *TTYBroker) Approve(ctx context.Context, req Request) (Decision, error) 
 			fmt.Fprintf(b.out, "\n%s\n", b.style("33", "  ⏱ timed out -> denied (fail-closed)"))
 		}
 		return DecisionDeny, wrapContextErr(waitCtx.Err())
-	case res := <-ch:
+	case res := <-b.readRes:
+		b.inFlight = false
 		if res.err != nil && (res.line == "" || !errors.Is(res.err, io.EOF)) {
 			fmt.Fprintf(b.out, "\n%s\n", b.style("31", "  ✗ closed -> denied"))
 			return DecisionDeny, fmt.Errorf("%w: %w", ErrUIError, res.err)
@@ -465,10 +592,16 @@ func (b *TTYBroker) style(code, text string) string {
 }
 
 func (b *TTYBroker) renderCard(req Request, timeout time.Duration) {
+	kind := SanitizeTerminal(req.Kind)
+	target := SanitizeTerminal(req.Target)
+	ruleID := SanitizeTerminal(req.RuleID)
+	entity := SanitizeTerminal(req.Entity)
+	host := SanitizeTerminal(HostFromEntity(req.Entity))
+
 	border := b.style("33", "│")
 	header := fmt.Sprintf("╭─ %s %s ─────────────────────────────",
 		b.style("1;33", "torii ⛩️  HOLD"),
-		b.style("2", "· "+req.Kind),
+		b.style("2", "· "+kind),
 	)
 	footer := b.style("33", "╰──────────────────────────────────────────────────────")
 
@@ -478,25 +611,25 @@ func (b *TTYBroker) renderCard(req Request, timeout time.Duration) {
 	if req.Kind == "egress" {
 		targetLabel = "Host"
 	}
-	fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", targetLabel+":"), b.style("1;36", req.Target))
+	fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", targetLabel+":"), b.style("1;36", target))
 
 	for _, f := range SummarizeDetail(req.Detail) {
-		fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", f.Label+":"), f.Value)
+		fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", SanitizeTerminal(f.Label)+":"), SanitizeTerminal(f.Value))
 	}
 
-	fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", "Rule:"), b.style("31", req.RuleID))
+	fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", "Rule:"), b.style("31", ruleID))
 	if prov := FormatProvenance(req, true); prov != "" {
-		fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", "Provenance:"), prov)
+		fmt.Fprintf(b.out, "%s %-11s %s\n", border, b.style("1", "Provenance:"), SanitizeTerminal(prov))
 	}
 	fmt.Fprintf(b.out, "%s\n", footer)
 
-	if req.Entity != "" {
+	if entity != "" {
 		fmt.Fprintf(b.out, "  %s Allow once      %s Trust %s (session)\n",
 			b.style("1;32", "[a]"),
 			b.style("1;36", "[s]"),
-			req.Entity,
+			entity,
 		)
-		if host := HostFromEntity(req.Entity); host != "" {
+		if host != "" {
 			fmt.Fprintf(b.out, "  %s Always allow %s (save to policy.json)\n",
 				b.style("1;34", "[p]"),
 				host,
@@ -505,7 +638,7 @@ func (b *TTYBroker) renderCard(req Request, timeout time.Duration) {
 		fmt.Fprintf(b.out, "  %s Deny      %s Always deny %s (session)\n",
 			b.style("1;31", "[d/Enter]"),
 			b.style("31", "[x]"),
-			req.Entity,
+			entity,
 		)
 	} else {
 		fmt.Fprintf(b.out, "  %s Allow once   %s Deny\n",
@@ -517,15 +650,17 @@ func (b *TTYBroker) renderCard(req Request, timeout time.Duration) {
 }
 
 func (b *TTYBroker) renderOutcome(d Decision, req Request) {
+	entity := SanitizeTerminal(req.Entity)
+	host := SanitizeTerminal(HostFromEntity(req.Entity))
 	switch d {
 	case DecisionAllowOnce:
 		fmt.Fprintf(b.out, "  %s\n", b.style("32", "✓ allowed once"))
 	case DecisionAllowSession:
-		fmt.Fprintf(b.out, "  %s\n", b.style("36", fmt.Sprintf("✓ trusted %s for this session", req.Entity)))
+		fmt.Fprintf(b.out, "  %s\n", b.style("36", fmt.Sprintf("✓ trusted %s for this session", entity)))
 	case DecisionAllowAlways:
-		fmt.Fprintf(b.out, "  %s\n", b.style("34", fmt.Sprintf("✓ always allowed %s (saved to policy.json)", HostFromEntity(req.Entity))))
+		fmt.Fprintf(b.out, "  %s\n", b.style("34", fmt.Sprintf("✓ always allowed %s (saved to policy.json)", host)))
 	case DecisionDenySession:
-		fmt.Fprintf(b.out, "  %s\n", b.style("31", fmt.Sprintf("✗ denied %s for this session", req.Entity)))
+		fmt.Fprintf(b.out, "  %s\n", b.style("31", fmt.Sprintf("✗ denied %s for this session", entity)))
 	default:
 		fmt.Fprintf(b.out, "  %s\n", b.style("31", "✗ denied"))
 	}

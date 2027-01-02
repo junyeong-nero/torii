@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/junyeong-nero/torii/internal/taint"
 )
@@ -144,9 +145,11 @@ func ParseConfig(raw []byte) (Config, error) {
 }
 
 // StarterConfig returns a clean starter configuration for `torii policy init`.
+// Only read-only package registries are pre-allowed by default; write-capable
+// multi-tenant APIs (such as api.github.com) require explicit user trust.
 func StarterConfig() Config {
 	return Config{
-		AllowHosts:          []string{"api.github.com", "registry.npmjs.org", "pypi.org"},
+		AllowHosts:          []string{"registry.npmjs.org", "pypi.org", "proxy.golang.org"},
 		DenyHosts:           []string{},
 		AllowTools:          []string{},
 		DenyTools:           []string{},
@@ -157,26 +160,86 @@ func StarterConfig() Config {
 	}
 }
 
-// WriteStarterConfig writes a formatted starter policy.json file.
+func withPolicyFileLock(path string, fn func() error) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create policy dir: %w", err)
+	}
+	lockFile, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open policy lock: %w", err)
+	}
+	defer lockFile.Close()
+
+	for {
+		err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return fmt.Errorf("lock policy file: %w", err)
+		}
+	}
+	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
+	return fn()
+}
+
+func atomicWriteFile(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create policy dir: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".torii-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	cleanup := func() { _ = os.Remove(tmp) }
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
+// WriteStarterConfig writes a formatted starter policy.json file atomically.
 func WriteStarterConfig(path string, force bool) error {
 	p := expandHome(strings.TrimSpace(path))
 	if p == "" {
 		return fmt.Errorf("empty policy config path")
 	}
-	if !force {
-		if _, err := os.Stat(p); err == nil {
-			return fmt.Errorf("policy file already exists at %s (pass --force to overwrite)", p)
+	return withPolicyFileLock(p, func() error {
+		if !force {
+			if _, err := os.Stat(p); err == nil {
+				return fmt.Errorf("policy file already exists at %s (pass --force to overwrite)", p)
+			}
 		}
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return fmt.Errorf("create policy dir: %w", err)
-	}
-	data, err := json.MarshalIndent(StarterConfig(), "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	return os.WriteFile(p, data, 0o600)
+		data, err := json.MarshalIndent(StarterConfig(), "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		return atomicWriteFile(p, data)
+	})
 }
 
 // AddAllowHostToFile adds host (or wildcard pattern like *.example.com) to allow_hosts
@@ -199,48 +262,44 @@ func AddScopedHost(path, host, project string) (added bool, err error) {
 	if err := validateHostPattern(h); err != nil {
 		return false, err
 	}
+	if project != "" && (!filepath.IsAbs(project) || filepath.Clean(project) != project) {
+		return false, fmt.Errorf("invalid project path %q", project)
+	}
 
-	cfg, _, err := LoadConfig(p, false)
-	if err != nil {
-		return false, err
-	}
-	allowed := cfg.AllowHosts
-	if project != "" {
-		if !filepath.IsAbs(project) || filepath.Clean(project) != project {
-			return false, fmt.Errorf("invalid project path %q", project)
+	err = withPolicyFileLock(p, func() error {
+		cfg, _, err := LoadConfig(p, false)
+		if err != nil {
+			return err
 		}
-		allowed = cfg.ProjectAllowHosts[project]
-	}
-	for _, existing := range allowed {
-		if strings.ToLower(strings.TrimSpace(existing)) == h {
-			return false, nil
+		allowed := cfg.AllowHosts
+		if project != "" {
+			allowed = cfg.ProjectAllowHosts[project]
 		}
-	}
-	if project == "" {
-		cfg.AllowHosts = append(allowed, h)
-	} else {
-		if cfg.ProjectAllowHosts == nil {
-			cfg.ProjectAllowHosts = make(map[string][]string)
+		for _, existing := range allowed {
+			if strings.ToLower(strings.TrimSpace(existing)) == h {
+				return nil
+			}
 		}
-		cfg.ProjectAllowHosts[project] = append(allowed, h)
-	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return false, fmt.Errorf("create policy dir: %w", err)
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return false, err
-	}
-	data = append(data, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return false, err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
-		return false, err
-	}
-	return true, nil
+		if project == "" {
+			cfg.AllowHosts = append(allowed, h)
+		} else {
+			if cfg.ProjectAllowHosts == nil {
+				cfg.ProjectAllowHosts = make(map[string][]string)
+			}
+			cfg.ProjectAllowHosts[project] = append(allowed, h)
+		}
+		data, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		if err := atomicWriteFile(p, data); err != nil {
+			return err
+		}
+		added = true
+		return nil
+	})
+	return added, err
 }
 
 // SetModeInFile updates the "mode" field ("enforce" or "learn") in policy.json, creating the file if needed.
@@ -256,28 +315,19 @@ func SetModeInFile(path, mode string) error {
 	if p == "" {
 		return fmt.Errorf("empty policy config path")
 	}
-	cfg, _, err := LoadConfig(p, false)
-	if err != nil {
-		return err
-	}
-	cfg.Mode = m
-	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
-		return fmt.Errorf("create policy dir: %w", err)
-	}
-	data, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return err
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return withPolicyFileLock(p, func() error {
+		cfg, _, err := LoadConfig(p, false)
+		if err != nil {
+			return err
+		}
+		cfg.Mode = m
+		data, err := json.MarshalIndent(cfg, "", "  ")
+		if err != nil {
+			return err
+		}
+		data = append(data, '\n')
+		return atomicWriteFile(p, data)
+	})
 }
 
 func isValidHostLabel(label string) bool {

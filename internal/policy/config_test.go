@@ -1,7 +1,12 @@
 package policy
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/junyeong-nero/torii/internal/taint"
@@ -32,6 +37,59 @@ func TestParseAndWriteConfig(t *testing.T) {
 	}
 	if cfg.DefaultPrompt != "auto" || len(cfg.AllowHosts) == 0 {
 		t.Fatalf("unexpected starter config: %+v", cfg)
+	}
+	if slices.Contains(cfg.AllowHosts, "api.github.com") {
+		t.Fatalf("StarterConfig must not pre-allow write-capable api.github.com: %+v", cfg.AllowHosts)
+	}
+	if !slices.Contains(cfg.AllowHosts, "registry.npmjs.org") || !slices.Contains(cfg.AllowHosts, "pypi.org") {
+		t.Fatalf("expected read-only registries in StarterConfig: %+v", cfg.AllowHosts)
+	}
+}
+
+func TestConcurrentPolicyFileWritesAtomicAndLocked(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "policy.json")
+
+	const workers = 20
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*2)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if _, err := AddScopedHost(p, fmt.Sprintf("host-%02d.example", idx), ""); err != nil {
+				errCh <- err
+			}
+			mode := "enforce"
+			if idx%2 == 0 {
+				mode = "learn"
+			}
+			if err := SetModeInFile(p, mode); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent policy write error: %v", err)
+	}
+
+	cfg, loaded, err := LoadConfig(p, true)
+	if err != nil || !loaded {
+		t.Fatalf("LoadConfig after concurrent writes: loaded=%v err=%v", loaded, err)
+	}
+	if len(cfg.AllowHosts) != workers {
+		t.Fatalf("expected all %d hosts preserved under flock, got %d: %v", workers, len(cfg.AllowHosts), cfg.AllowHosts)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, ent := range entries {
+		if strings.HasSuffix(ent.Name(), ".tmp") {
+			t.Fatalf("leftover temp file found: %s", ent.Name())
+		}
 	}
 }
 

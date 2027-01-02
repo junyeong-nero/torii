@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -38,27 +39,32 @@ func IsDialogAvailable() bool {
 	return err == nil
 }
 
-// isMacOSScreenLocked returns true when the macOS GUI console screen is locked or inactive,
-// so remote sessions (e.g. Ovis mobile / background daemons) fail fast instead of hanging
-// on an invisible desktop dialog.
+var (
+	ioregScreenLockedRe = regexp.MustCompile(`"?CGSSessionScreenIsLocked"?\s*=\s*(?:Yes|1)\b`)
+	ioregOnConsoleRe    = regexp.MustCompile(`"?kCGSSessionOnConsoleKey"?\s*=\s*(?:Yes|1)\b`)
+)
+
+// isMacOSScreenLocked returns true when the macOS GUI console screen is locked,
+// inactive, or cannot be verified (fail-closed), so remote/headless sessions
+// fail fast instead of hanging on an invisible desktop dialog.
 func isMacOSScreenLocked(ctx context.Context) bool {
 	if runtime.GOOS != "darwin" {
 		return false
 	}
 	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
-	out, err := exec.CommandContext(cctx, "ioreg", "-n", "Root", "-d1").Output()
+	out, err := exec.CommandContext(cctx, "/usr/sbin/ioreg", "-n", "Root", "-d1").Output()
 	if err != nil {
-		return false
+		return true
 	}
 	return parseIORegScreenLocked(string(out))
 }
 
 func parseIORegScreenLocked(out string) bool {
-	if strings.Contains(out, `"CGSSessionScreenIsLocked"=Yes`) || strings.Contains(out, `CGSSessionScreenIsLocked = 1`) {
+	if ioregScreenLockedRe.MatchString(out) {
 		return true
 	}
-	if strings.Contains(out, `"kCGSSessionOnConsoleKey"=No`) && !strings.Contains(out, `"kCGSSessionOnConsoleKey"=Yes`) {
+	if !ioregOnConsoleRe.MatchString(out) {
 		return true
 	}
 	return false
@@ -111,7 +117,7 @@ func (b *DialogBroker) Approve(ctx context.Context, req Request) (Decision, erro
 		secs = 1
 	}
 
-	title := fmt.Sprintf("torii ⛩️ Hold & Ask (%s)", req.Kind)
+	title := fmt.Sprintf("torii ⛩️ Hold & Ask (%s)", SanitizeTerminal(req.Kind))
 	body := formatDialogBody(req)
 	mode := "once"
 	if HostFromEntity(req.Entity) != "" {
@@ -155,15 +161,15 @@ func formatDialogBody(req Request) string {
 	if req.Kind == "egress" {
 		targetLabel = "Host"
 	}
-	fmt.Fprintf(&sb, "%s: %s\n", targetLabel, req.Target)
+	fmt.Fprintf(&sb, "%s: %s\n", targetLabel, SanitizeTerminal(req.Target))
 
 	for _, f := range SummarizeDetail(req.Detail) {
-		fmt.Fprintf(&sb, "%s: %s\n", f.Label, f.Value)
+		fmt.Fprintf(&sb, "%s: %s\n", SanitizeTerminal(f.Label), SanitizeTerminal(f.Value))
 	}
 
-	fmt.Fprintf(&sb, "Rule: %s\n", req.RuleID)
+	fmt.Fprintf(&sb, "Rule: %s\n", SanitizeTerminal(req.RuleID))
 	if prov := FormatProvenance(req, false); prov != "" {
-		fmt.Fprintf(&sb, "Provenance: %s", prov)
+		fmt.Fprintf(&sb, "Provenance: %s", SanitizeTerminal(prov))
 	}
 	return strings.TrimSpace(sb.String())
 }
