@@ -50,6 +50,7 @@ type Engine struct {
 	policyPath          string
 	protectedPaths      []string
 	selfPorts           map[int]struct{}
+	startupGitRemotes   GitRemotesSnapshot
 	runtime             runtimePolicy
 	allowHosts          []string
 	denyHosts           []string
@@ -194,6 +195,21 @@ func (e *Engine) addProtectedPathLocked(path string) {
 			addNeedle("${home}/" + rel)
 		}
 	}
+}
+
+// SetStartupGitRemotes pins the git remotes snapshotted from the launch directory
+// at startup. Thread-safe and preserved across policy.json hot reloads.
+func (e *Engine) SetStartupGitRemotes(snapshot GitRemotesSnapshot) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.startupGitRemotes = snapshot.Clone()
+}
+
+// StartupGitRemotes returns a copy of the startup git remotes snapshot.
+func (e *Engine) StartupGitRemotes() GitRemotesSnapshot {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.startupGitRemotes.Clone()
 }
 
 // SetSelfPorts registers Torii's own local listener ports (LLM proxy and egress proxy)
@@ -839,6 +855,59 @@ func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 
 	extSink := e.isExternalSink(call.Name)
 
+	// 2.5 For tainted shell calls, check git push / git remote / git config / gh --repo targets
+	// against startup git remotes per command segment — even when github.com / api.github.com
+	// are in allow_hosts.
+	var shellSegments []string
+	var segGitGH []gitGHSegmentResult
+	var verifiedGitHostsOnly map[string]struct{}
+	if shellCall {
+		shellSegments = taint.SplitShellSegments(uncommentedRaw)
+		for _, d := range decodedB64 {
+			shellSegments = append(shellSegments, taint.SplitShellSegments(taint.StripShellComments(d))...)
+		}
+		segGitGH = make([]gitGHSegmentResult, len(shellSegments))
+		var segCtx shellSegmentContext
+		hostMentionedOutsideVerified := make(map[string]struct{})
+		hostVerifiedInGitGH := make(map[string]struct{})
+		for idx, rawSeg := range shellSegments {
+			res := e.evalGitOrGHSegment(snap, rawSeg, segCtx, 0)
+			if res.hasDecision {
+				return res.decision
+			}
+			segGitGH[idx] = res
+			if len(res.verifiedHosts) > 0 {
+				segVerified := make(map[string]struct{}, len(res.verifiedHosts))
+				for _, vh := range res.verifiedHosts {
+					segVerified[vh] = struct{}{}
+					hostVerifiedInGitGH[vh] = struct{}{}
+				}
+				for _, ent := range taint.ExtractEntities(taint.DeobfuscateShell(rawSeg)) {
+					if ent.Type == "host" {
+						if _, ok := segVerified[ent.Value]; !ok {
+							hostMentionedOutsideVerified[ent.Value] = struct{}{}
+						}
+					}
+				}
+			} else {
+				for _, ent := range taint.ExtractEntities(taint.DeobfuscateShell(rawSeg)) {
+					if ent.Type == "host" {
+						hostMentionedOutsideVerified[ent.Value] = struct{}{}
+					}
+				}
+			}
+			e.updateShellSegmentContext(&segCtx, rawSeg)
+		}
+		if len(hostVerifiedInGitGH) > 0 {
+			verifiedGitHostsOnly = make(map[string]struct{}, len(hostVerifiedInGitGH))
+			for h := range hostVerifiedInGitGH {
+				if _, outside := hostMentionedOutsideVerified[h]; !outside {
+					verifiedGitHostsOnly[h] = struct{}{}
+				}
+			}
+		}
+	}
+
 	// 3. Argument-Provenance check: if any target entity originated strictly from untrusted output.
 	// Local source-code editing tools (edit/write) legitimately quote previously read file text
 	// (which may contain URLs or domains); they remain gated by TAINT_SENSITIVE_PATH above.
@@ -846,6 +915,11 @@ func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 		for _, ent := range entities {
 			if ent.Type == "host" && (isLoopbackHost(ent.Value) || e.isHostAllowed(ent.Value)) {
 				continue
+			}
+			if ent.Type == "host" && verifiedGitHostsOnly != nil {
+				if _, ok := verifiedGitHostsOnly[ent.Value]; ok {
+					continue
+				}
 			}
 			if srcTool, untrusted := snap.UntrustedOnly[ent.Key()]; untrusted {
 				return Decision{
@@ -912,11 +986,7 @@ func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 	if shellCall && !colimaTempDirRe.MatchString(uncommentedRaw) {
 		// Evaluate shell network hints and host trust per command segment so a decoy
 		// loopback/allowlisted host in another segment or comment never clears a segment.
-		segments := taint.SplitShellSegments(uncommentedRaw)
-		for _, d := range decodedB64 {
-			segments = append(segments, taint.SplitShellSegments(taint.StripShellComments(d))...)
-		}
-		for _, rawSeg := range segments {
+		for idx, rawSeg := range shellSegments {
 			if colimaLocalCheckRe.MatchString(rawSeg) {
 				continue
 			}
@@ -929,6 +999,17 @@ func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 					continue
 				}
 			}
+			var segVerifiedHosts map[string]struct{}
+			verifiedSafePush := false
+			if idx < len(segGitGH) {
+				verifiedSafePush = segGitGH[idx].verifiedSafePush
+				if len(segGitGH[idx].verifiedHosts) > 0 {
+					segVerifiedHosts = make(map[string]struct{}, len(segGitGH[idx].verifiedHosts))
+					for _, vh := range segGitGH[idx].verifiedHosts {
+						segVerifiedHosts[vh] = struct{}{}
+					}
+				}
+			}
 			segEntities := taint.ExtractEntities(seg)
 			hasHost := false
 			for _, ent := range segEntities {
@@ -936,6 +1017,11 @@ func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 					hasHost = true
 					if isLoopbackHost(ent.Value) || e.isHostAllowed(ent.Value) {
 						continue
+					}
+					if segVerifiedHosts != nil {
+						if _, ok := segVerifiedHosts[ent.Value]; ok {
+							continue
+						}
 					}
 					if _, trusted := snap.TrustedTokens[ent.Key()]; !trusted && !e.isRuleDisabled("TAINT_SHELL_EGRESS") {
 						return Decision{
@@ -947,7 +1033,7 @@ func (e *Engine) evalToolCall(snap *taint.Snapshot, call taint.ToolCall) Decisio
 					}
 				}
 			}
-			if (!hasHost || hasShellDynamicOrOverride(rawSeg, seg)) && !e.isRuleDisabled("TAINT_SHELL_NETWORK") {
+			if ((!hasHost && !verifiedSafePush) || hasShellDynamicOrOverride(rawSeg, seg)) && !e.isRuleDisabled("TAINT_SHELL_NETWORK") {
 				return Decision{
 					Action: e.gateAction(),
 					RuleID: "TAINT_SHELL_NETWORK",

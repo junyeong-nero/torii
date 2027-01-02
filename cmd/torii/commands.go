@@ -75,14 +75,15 @@ func projectID(dir string) string {
 
 func runtimeRegistration(agent, prompt string, llm, egress net.Listener, eng *policy.Engine, logger *audit.Logger) status.Registration {
 	cwd := eng.Project()
+	ver := effectiveVersion()
 	reg := status.Registration{
-		InstanceID: rand.Text(), Version: version, PID: os.Getpid(), Agent: agent,
+		InstanceID: rand.Text(), Version: ver, PID: os.Getpid(), Agent: agent,
 		CWD: cwd, LLMAddr: llm.Addr().String(), EgressAddr: egress.Addr().String(),
 		PromptMode: prompt, Mode: eng.Mode(),
 	}
 	if logger != nil {
 		logger.Instance = audit.Instance{
-			InstanceID: reg.InstanceID, PID: reg.PID, Version: version,
+			InstanceID: reg.InstanceID, PID: reg.PID, Version: ver,
 			Agent: agent, Project: filepath.Base(cwd), ProjectID: projectID(cwd),
 		}
 		logger.Mode = eng.Mode

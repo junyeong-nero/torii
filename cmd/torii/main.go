@@ -15,12 +15,14 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/egress"
+	"github.com/junyeong-nero/torii/internal/policy"
 	"github.com/junyeong-nero/torii/internal/proxy"
 	"github.com/junyeong-nero/torii/internal/status"
 	"github.com/junyeong-nero/torii/internal/taint"
@@ -28,6 +30,34 @@ import (
 
 // Set at build time via -ldflags "-X main.version=v0.1.0".
 var version = "dev"
+
+func resolveVersion(ldflagsVersion string, info *debug.BuildInfo) string {
+	v := strings.TrimSpace(ldflagsVersion)
+	if v != "" && v != "dev" {
+		return v
+	}
+	if info != nil {
+		mv := strings.TrimSpace(info.Main.Version)
+		if mv != "" && mv != "(devel)" {
+			return mv
+		}
+	}
+	if v != "" {
+		return v
+	}
+	return "dev"
+}
+
+func effectiveVersion() string {
+	if v := strings.TrimSpace(version); v != "" && v != "dev" {
+		return v
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return resolveVersion(version, nil)
+	}
+	return resolveVersion(version, info)
+}
 
 const serverReadHeaderTimeout = 15 * time.Second
 
@@ -60,7 +90,7 @@ func main() {
 	case "allow":
 		err = runAllow(os.Args[2:], os.Stdout)
 	case "version", "-v", "--version":
-		fmt.Printf("torii %s\n", version)
+		fmt.Printf("torii %s\n", effectiveVersion())
 		return
 	case "-h", "--help", "help":
 		usage()
@@ -181,6 +211,7 @@ func runServe(args []string) error {
 	if err != nil {
 		return err
 	}
+	eng.SetStartupGitRemotes(policy.SnapshotGitRemotes(eng.Project()))
 	stopWatching := eng.Watch()
 	defer stopWatching()
 	broker, activePrompt := selectBroker(*headless, effectivePrompt, false)
@@ -375,6 +406,7 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 	if err != nil {
 		return err
 	}
+	eng.SetStartupGitRemotes(policy.SnapshotGitRemotes(eng.Project()))
 	stopWatching := eng.Watch()
 	defer stopWatching()
 	promptSetting := normalizePromptMode(effectivePrompt)

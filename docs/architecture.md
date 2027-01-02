@@ -48,7 +48,7 @@ For recognized JSON or server-sent event (SSE) responses, Torii evaluates tool c
 
 In **enforce** mode (default), `internal/policy` returns allow, ask, or block:
 
-- **Tools:** Explicit tool and host denies and destructive shell patterns are checked even on clean sessions. `allow_tools` bypasses subsequent taint checks. When tainted, Torii checks for untrusted arguments, unverified destinations, sensitive paths and mutations, and destructive operations. Local file edits can quote untrusted text without triggering the untrusted-argument rule; sensitive-path checks still apply.
+- **Tools:** Explicit tool and host denies and destructive shell patterns are checked even on clean sessions. `allow_tools` bypasses subsequent taint checks. When tainted, Torii checks for untrusted arguments, unverified destinations, sensitive paths and mutations, and destructive operations. Local file edits can quote untrusted text without triggering the untrusted-argument rule; sensitive-path checks still apply. At startup, Torii snapshots the launch repository's git remotes (`git remote -v`) and gates tainted `git push`, remote/config URL mutations, `gh --repo`/`-R`/`GH_REPO`/`gh api` calls targeting other repositories, and `gh gist create`/`edit` even when `github.com` or `api.github.com` is in `allow_hosts`.
 - **Egress:** Loopback and built-in upstream hosts are exempt. Next come `deny_hosts`, `allow_hosts`, and session denials. Clean sessions and trusted hosts pass; other destinations in a tainted session normally require approval. The check runs before opening a tunnel.
 - **Approval:** `internal/approval` supports terminal prompts and macOS dialogs. When the Pi UI is connected and the wrapper would use a dialog, it can prompt inside Pi instead. Timeouts deny the request. Headless mode blocks rather than prompting. **Always Allow** updates the running engine and attempts to persist the host in `allow_hosts`.
 
@@ -67,6 +67,6 @@ In **learn** mode, both proxies and Pi tool checks let ask and block decisions p
 
 ## Limits
 
-Torii is not a sandbox. Clients can ignore base URLs or proxy variables, and raw sockets bypass egress checks. `CONNECT` policy checks the destination host, not the encrypted payload, path, or account. Allowing a shared host permits tunnels to that host across tenants.
+Torii is not a sandbox. Clients can ignore base URLs or proxy variables, and raw sockets bypass egress checks. `CONNECT` policy checks the destination host, not the encrypted payload, path, or account. Allowing a shared host permits tunnels to that host across tenants. Startup git remote and `gh` repository checks inspect direct shell/CLI tool calls before execution, not arbitrary scripts or binaries that bypass those CLIs.
 
 Coverage depends on recognized formats, available conversation history, and heuristic matches. Unrecognized calls or secrets can pass through, and benign actions can trigger prompts. Status and audit records may include command arguments, paths, and destinations; treat them as sensitive.

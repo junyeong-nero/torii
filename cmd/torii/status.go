@@ -23,7 +23,7 @@ func annotateStatus(s *status.Snapshot) {
 	switch s.Version {
 	case "":
 		s.VersionState = "unknown"
-	case version:
+	case effectiveVersion():
 		s.VersionState = "current"
 	default:
 		s.VersionState = "mismatch"
@@ -190,7 +190,7 @@ func renderStatusView(out io.Writer, snaps []status.Snapshot, recentLimit int, c
 		case "unknown":
 			v = "unknown (restart to refresh)"
 		case "mismatch":
-			v += " (mismatch: CLI " + approval.SanitizeTerminal(version) + ")"
+			v += " (mismatch: CLI " + approval.SanitizeTerminal(effectiveVersion()) + ")"
 		}
 		mode := approval.SanitizeTerminal(s.Mode)
 		policyState := approval.SanitizeTerminal(s.PolicyState)
