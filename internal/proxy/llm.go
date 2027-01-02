@@ -3,15 +3,20 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"net/url"
+	"path"
+	"sort"
 	"strings"
 	"time"
 
@@ -21,6 +26,15 @@ import (
 	"github.com/junyeong-nero/torii/internal/status"
 	"github.com/junyeong-nero/torii/internal/taint"
 )
+
+const (
+	maxLLMRequestBytes    = 32 << 20 // 32 MiB
+	maxPiHookRequestBytes = 4 << 20  // 4 MiB
+	maxDecompressedBytes  = 32 << 20 // 32 MiB
+	maxJSONResponseBytes  = 32 << 20 // 32 MiB
+)
+
+var errBodyTooLarge = errors.New("body exceeds maximum allowed size")
 
 // LLMProxy intercepts LLM API requests and responses, updating shared SessionStore taint state,
 // redacting secrets from tool outputs, and enforcing Argument-Provenance rules on tool calls.
@@ -65,9 +79,14 @@ func NewLLMProxy(store *taint.SessionStore, eng *policy.Engine, broker approval.
 		Policy:      eng,
 		Broker:      broker,
 		UpstreamURL: parsed,
-		Client:      &http.Client{Timeout: 0}, // streaming responses can be long-lived
-		Logger:      log.New(io.Discard, "", 0),
-		SessionID:   "default",
+		Client: &http.Client{
+			Timeout: 0, // streaming responses can be long-lived
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		Logger:    log.New(io.Discard, "", 0),
+		SessionID: "default",
 	}, nil
 }
 
@@ -160,28 +179,56 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sess := p.Store.Get(sid)
 
 	if r.Body != nil {
-		reqBody, err = io.ReadAll(r.Body)
+		reqBody, err = readAllBounded(r.Body, maxLLMRequestBytes)
 		r.Body.Close()
 		if err != nil {
+			if errors.Is(err, errBodyTooLarge) {
+				http.Error(w, "[torii] request body too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "[torii] failed reading request body", http.StatusBadRequest)
 			return
 		}
 	}
 
-	// Inspect and redact JSON LLM requests (transparently gunzipping when Content-Encoding: gzip).
+	// Validate and transparently decompress supported request Content-Encoding (gzip/deflate);
+	// fail closed on unsupported or corrupt encodings instead of bypassing inspection.
+	reqEncs := parseContentEncodings(r.Header)
+	if len(reqEncs) > 0 {
+		if len(reqEncs) > 1 || (reqEncs[0] != "gzip" && reqEncs[0] != "x-gzip" && reqEncs[0] != "deflate") {
+			http.Error(w, fmt.Sprintf("[torii] unsupported request Content-Encoding %q", r.Header.Get("Content-Encoding")), http.StatusBadRequest)
+			return
+		}
+	}
+
+	// Inspect and redact JSON LLM requests (transparently decompressing gzip/deflate).
 	dropContentEncoding := false
 	nonGen := isNonGenerationEndpoint(forwardPath)
-	if r.Method == http.MethodPost && len(reqBody) > 0 {
+	if len(reqBody) > 0 {
 		inspectBody := reqBody
 		bodyModified := false
-		isGzip := strings.EqualFold(strings.TrimSpace(r.Header.Get("Content-Encoding")), "gzip")
-		if isGzip {
-			if decoded, derr := gunzipBytes(reqBody); derr == nil {
-				inspectBody = decoded
+		wasCompressed := len(reqEncs) == 1
+		if wasCompressed {
+			var decoded []byte
+			var derr error
+			switch reqEncs[0] {
+			case "gzip", "x-gzip":
+				decoded, derr = gunzipBytes(reqBody, maxDecompressedBytes)
+			case "deflate":
+				decoded, derr = inflateBytes(reqBody, maxDecompressedBytes)
 			}
+			if derr != nil {
+				if errors.Is(derr, errBodyTooLarge) {
+					http.Error(w, "[torii] decompressed request body too large", http.StatusRequestEntityTooLarge)
+					return
+				}
+				http.Error(w, fmt.Sprintf("[torii] invalid %s request body", reqEncs[0]), http.StatusBadRequest)
+				return
+			}
+			inspectBody = decoded
 		}
 
-		if isJSONPayload(inspectBody) {
+		if r.Method == http.MethodPost && isJSONPayload(inspectBody) {
 			var redacted []byte
 			var modified bool
 			redacted, dlpFindings, modified = taint.RedactToolResultsJSON(inspectBody)
@@ -260,7 +307,7 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 		if bodyModified {
 			reqBody = inspectBody
-			if isGzip {
+			if wasCompressed {
 				dropContentEncoding = true
 			}
 		}
@@ -298,23 +345,54 @@ func (p *LLMProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if p.Verbose {
 		p.Logger.Printf("[torii llm resp] status=%d ct=%q ce=%q", resp.StatusCode, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"))
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 || snap == nil {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 || resp.StatusCode == http.StatusNoContent {
 		copyResponsePassthrough(w, resp)
 		return
 	}
 
-	// Upstream validated the request with 2xx: commit TrustedTokens/UserCorpus monotonically
-	// and evaluate response tool calls against the merged monotonic session snapshot.
-	sess.ApplySnapshot(snap, dlpFindings)
-	evalSnap := sess.CloneSnapshot()
+	var evalSnap *taint.Snapshot
+	if snap != nil {
+		// Upstream validated the request with 2xx: commit TrustedTokens/UserCorpus monotonically
+		// and evaluate response tool calls against the merged monotonic session snapshot.
+		sess.ApplySnapshot(snap, dlpFindings)
+		evalSnap = sess.CloneSnapshot()
+	} else {
+		evalSnap = sess.CloneSnapshot()
+	}
 
-	bodyReader := bufio.NewReaderSize(resp.Body, 64*1024)
+	inspectableCT := strings.Contains(ct, "json") || strings.Contains(ct, "text/event-stream") || ct == ""
+	if snap == nil && !evalSnap.Tainted && !(resp.StatusCode == http.StatusOK && inspectableCT) {
+		copyResponsePassthrough(w, resp)
+		return
+	}
+
+	respBody, decompCloser, wasDecompressed, err := openUpstreamBody(resp, maxDecompressedBytes)
+	if err != nil {
+		http.Error(w, "[torii] "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	if decompCloser != nil {
+		defer decompCloser.Close()
+	}
+	if wasDecompressed {
+		resp.Header.Del("Content-Encoding")
+		resp.Header.Del("Content-Length")
+	}
+
+	bodyReader := bufio.NewReaderSize(respBody, 64*1024)
+	if wasDecompressed {
+		if _, perr := bodyReader.Peek(1); perr != nil && !errors.Is(perr, io.EOF) {
+			http.Error(w, fmt.Sprintf("[torii] failed decompressing upstream response: %v", perr), http.StatusBadGateway)
+			return
+		}
+	}
+
 	kind := detectResponseKind(ct, bodyReader)
 	switch kind {
 	case "sse":
-		p.handleSSEResponse(w, r.Context(), resp, bodyReader, sess, evalSnap)
+		p.handleSSEResponse(w, r.Context(), resp, bodyReader, decompCloser, sess, evalSnap)
 	case "json":
-		p.handleJSONResponse(w, r.Context(), resp, bodyReader, sess, evalSnap)
+		p.handleJSONResponse(w, r.Context(), resp, bodyReader, decompCloser, sess, evalSnap)
 	default:
 		copyResponsePassthroughReader(w, resp, bodyReader)
 	}
@@ -397,15 +475,26 @@ func extractSessionFromPath(path string) (string, string) {
 
 func joinURLPath(basePath, reqPath string) string {
 	b := strings.TrimRight(basePath, "/")
-	r := "/" + strings.TrimLeft(reqPath, "/")
+	hadTrailingSlash := strings.HasSuffix(reqPath, "/")
+	cleaned := path.Clean("/" + reqPath)
+	if !strings.HasPrefix(cleaned, "/") {
+		cleaned = "/" + cleaned
+	}
+	if hadTrailingSlash && cleaned != "/" && !strings.HasSuffix(cleaned, "/") {
+		cleaned += "/"
+	}
 	if b == "" {
-		return r
+		return cleaned
 	}
 	// Avoid duplicating /v1 when both basePath and reqPath contain it.
-	if strings.HasSuffix(b, "/v1") && strings.HasPrefix(r, "/v1/") {
-		return b + strings.TrimPrefix(r, "/v1")
+	if strings.HasSuffix(b, "/v1") && (cleaned == "/v1" || strings.HasPrefix(cleaned, "/v1/")) {
+		suffix := strings.TrimPrefix(cleaned, "/v1")
+		if suffix == "" {
+			return b
+		}
+		return b + suffix
 	}
-	return b + r
+	return b + cleaned
 }
 
 func (p *LLMProxy) sanitizePoisonedToolsJSON(raw []byte, poisoned map[string]struct{}) ([]byte, bool) {
@@ -484,13 +573,121 @@ func isJSONPayload(b []byte) bool {
 	return len(trimmed) > 0 && trimmed[0] == '{'
 }
 
-func gunzipBytes(b []byte) ([]byte, error) {
+type limitedErrorReader struct {
+	r         io.Reader
+	remaining int64
+}
+
+func (l *limitedErrorReader) Read(p []byte) (int, error) {
+	if l.remaining <= 0 {
+		var one [1]byte
+		n, err := l.r.Read(one[:])
+		if n > 0 {
+			return 0, errBodyTooLarge
+		}
+		if err != nil {
+			return 0, err
+		}
+		return 0, errBodyTooLarge
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+func readAllBounded(r io.Reader, maxBytes int64) ([]byte, error) {
+	return io.ReadAll(&limitedErrorReader{r: r, remaining: maxBytes})
+}
+
+func parseContentEncodings(hdr http.Header) []string {
+	var encs []string
+	for _, v := range hdr.Values("Content-Encoding") {
+		for _, part := range strings.Split(v, ",") {
+			p := strings.ToLower(strings.TrimSpace(part))
+			if p == "" || p == "identity" {
+				continue
+			}
+			encs = append(encs, p)
+		}
+	}
+	return encs
+}
+
+func newDeflateReader(r io.Reader) (io.ReadCloser, error) {
+	br := bufio.NewReader(r)
+	peek, err := br.Peek(2)
+	if err != nil && len(peek) < 2 {
+		return nil, fmt.Errorf("invalid deflate stream: %w", err)
+	}
+	// Standard HTTP deflate is zlib-wrapped (RFC 1950): CM=8, CINFO<=7, (CMF*256+FLG)%31==0.
+	if (peek[0]&0x0f) == 8 && (peek[0]>>4) <= 7 && (uint16(peek[0])<<8|uint16(peek[1]))%31 == 0 {
+		zr, zerr := zlib.NewReader(br)
+		if zerr != nil {
+			return nil, zerr
+		}
+		return zr, nil
+	}
+	// Fallback to raw RFC 1951 deflate.
+	return flate.NewReader(br), nil
+}
+
+func gunzipBytes(b []byte, maxBytes int64) ([]byte, error) {
 	gr, err := gzip.NewReader(bytes.NewReader(b))
 	if err != nil {
 		return nil, err
 	}
-	defer gr.Close()
-	return io.ReadAll(gr)
+	out, err := readAllBounded(gr, maxBytes)
+	if err != nil {
+		_ = gr.Close()
+		return nil, err
+	}
+	if err := gr.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func inflateBytes(b []byte, maxBytes int64) ([]byte, error) {
+	rc, err := newDeflateReader(bytes.NewReader(b))
+	if err != nil {
+		return nil, err
+	}
+	out, err := readAllBounded(rc, maxBytes)
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	if err := rc.Close(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func openUpstreamBody(resp *http.Response, maxBytes int64) (io.Reader, io.Closer, bool, error) {
+	encs := parseContentEncodings(resp.Header)
+	if len(encs) == 0 {
+		return resp.Body, nil, false, nil
+	}
+	if len(encs) > 1 {
+		return nil, nil, false, fmt.Errorf("unsupported upstream Content-Encoding %q", resp.Header.Get("Content-Encoding"))
+	}
+	var rc io.ReadCloser
+	var err error
+	switch encs[0] {
+	case "gzip", "x-gzip":
+		rc, err = gzip.NewReader(resp.Body)
+	case "deflate":
+		rc, err = newDeflateReader(resp.Body)
+	default:
+		return nil, nil, false, fmt.Errorf("unsupported upstream Content-Encoding %q", resp.Header.Get("Content-Encoding"))
+	}
+	if err != nil {
+		return nil, nil, false, fmt.Errorf("invalid %s upstream response: %w", encs[0], err)
+	}
+	return &limitedErrorReader{r: rc, remaining: maxBytes}, rc, true, nil
 }
 
 func isChatGPTSubscriptionBearer(authHeader string) bool {
@@ -738,9 +935,13 @@ func (p *LLMProxy) handlePiHook(w http.ResponseWriter, r *http.Request, sid, pat
 		http.Error(w, "[torii] method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(r.Body)
+	body, err := readAllBounded(r.Body, maxPiHookRequestBytes)
 	r.Body.Close()
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			http.Error(w, "[torii] hook body too large", http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "[torii] failed reading hook body", http.StatusBadRequest)
 		return
 	}
@@ -896,12 +1097,137 @@ func formatAuditDetail(rawArgs string) string {
 	return strings.Join(parts, " | ")
 }
 
-// handleJSONResponse inspects non-streaming Anthropic, OpenAI Chat, and OpenAI Responses JSON replies.
-func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, body io.Reader, sess *taint.SessionState, snap *taint.Snapshot) {
-	raw, err := io.ReadAll(body)
+func isResponsesToolItemType(itemType string) bool {
+	switch itemType {
+	case "function_call", "custom_tool_call", "local_shell_call", "shell_call", "apply_patch_call", "mcp_call":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractResponsesShellArgs(item map[string]any) string {
+	src := item
+	if act, ok := item["action"].(map[string]any); ok && len(act) > 0 {
+		src = act
+	}
+	var cmds []string
+	if s, ok := src["command"].(string); ok && s != "" {
+		cmds = append(cmds, s)
+	} else if arr, ok := src["command"].([]any); ok && len(arr) > 0 {
+		parts := make([]string, 0, len(arr))
+		for _, el := range arr {
+			if s, ok := el.(string); ok {
+				parts = append(parts, s)
+			}
+		}
+		if len(parts) > 0 {
+			cmds = append(cmds, strings.Join(parts, " "))
+		}
+	}
+	if arr, ok := src["commands"].([]any); ok && len(arr) > 0 {
+		for _, el := range arr {
+			if s, ok := el.(string); ok && s != "" {
+				cmds = append(cmds, s)
+			}
+		}
+	}
+	if len(cmds) == 0 {
+		if args, ok := item["arguments"].(string); ok && args != "" {
+			return args
+		}
+		if inp, ok := item["input"].(string); ok && inp != "" {
+			return inp
+		}
+		if b, err := json.Marshal(src); err == nil {
+			return string(b)
+		}
+		return ""
+	}
+	joined := strings.Join(cmds, "\n")
+	if wd, ok := src["working_directory"].(string); ok && wd != "" {
+		joined = wd + "\n" + joined
+	}
+	out := map[string]any{"command": joined}
+	if wd, ok := src["working_directory"].(string); ok && wd != "" {
+		out["working_directory"] = wd
+	}
+	b, err := json.Marshal(out)
 	if err != nil {
-		http.Error(w, "[torii] failed reading upstream JSON", http.StatusBadGateway)
+		return joined
+	}
+	return string(b)
+}
+
+func extractResponsesToolCall(item map[string]any) (taint.ToolCall, bool) {
+	itemType, _ := item["type"].(string)
+	if !isResponsesToolItemType(itemType) {
+		return taint.ToolCall{}, false
+	}
+	id, _ := item["call_id"].(string)
+	if id == "" {
+		id, _ = item["id"].(string)
+	}
+	name, _ := item["name"].(string)
+	if name == "" {
+		name = itemType
+	}
+
+	var rawArgs string
+	switch itemType {
+	case "function_call", "custom_tool_call", "mcp_call":
+		if args, ok := item["arguments"].(string); ok && args != "" {
+			rawArgs = args
+		} else if inp, ok := item["input"].(string); ok && inp != "" {
+			rawArgs = inp
+		} else if argsObj, ok := item["arguments"]; ok && argsObj != nil {
+			if b, err := json.Marshal(argsObj); err == nil {
+				rawArgs = string(b)
+			}
+		} else if inpObj, ok := item["input"]; ok && inpObj != nil {
+			if b, err := json.Marshal(inpObj); err == nil {
+				rawArgs = string(b)
+			}
+		}
+	case "local_shell_call", "shell_call":
+		rawArgs = extractResponsesShellArgs(item)
+	case "apply_patch_call":
+		if op, ok := item["operation"]; ok && op != nil {
+			if b, err := json.Marshal(op); err == nil {
+				rawArgs = string(b)
+			}
+		} else if args, ok := item["arguments"].(string); ok && args != "" {
+			rawArgs = args
+		} else if inp, ok := item["input"].(string); ok && inp != "" {
+			rawArgs = inp
+		} else if b, err := json.Marshal(item); err == nil {
+			rawArgs = string(b)
+		}
+	}
+
+	return taint.ToolCall{
+		ID:      id,
+		Name:    name,
+		RawArgs: rawArgs,
+	}, true
+}
+
+// handleJSONResponse inspects non-streaming Anthropic, OpenAI Chat, and OpenAI Responses JSON replies.
+func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, body io.Reader, decompCloser io.Closer, sess *taint.SessionState, snap *taint.Snapshot) {
+	raw, err := readAllBounded(body, maxJSONResponseBytes)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			http.Error(w, "[torii] upstream JSON response too large", http.StatusBadGateway)
+			return
+		}
+		http.Error(w, fmt.Sprintf("[torii] failed reading upstream JSON: %v", err), http.StatusBadGateway)
 		return
+	}
+	if decompCloser != nil {
+		if cerr := decompCloser.Close(); cerr != nil {
+			http.Error(w, fmt.Sprintf("[torii] corrupt compressed upstream JSON: %v", cerr), http.StatusBadGateway)
+			return
+		}
 	}
 
 	var root map[string]any
@@ -949,7 +1275,7 @@ func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context
 		}
 	}
 
-	// 2. OpenAI Chat Completions JSON: choices[].message.tool_calls[]
+	// 2. OpenAI Chat Completions JSON: choices[].message.tool_calls[] and legacy choices[].message.function_call
 	if choices, ok := root["choices"].([]any); ok {
 		for ci, rawCh := range choices {
 			ch, ok := rawCh.(map[string]any)
@@ -960,38 +1286,64 @@ func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context
 			if !ok {
 				continue
 			}
-			tcs, ok := msg["tool_calls"].([]any)
-			if !ok || len(tcs) == 0 {
-				continue
-			}
-			var keptTCs []any
 			var notices []string
-			for _, rawTC := range tcs {
-				tc, ok := rawTC.(map[string]any)
-				if !ok {
-					continue
+			hasRemainingCalls := false
+
+			if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+				var keptTCs []any
+				tcBlocked := false
+				for _, rawTC := range tcs {
+					tc, ok := rawTC.(map[string]any)
+					if !ok {
+						continue
+					}
+					id, _ := tc["id"].(string)
+					fn, _ := tc["function"].(map[string]any)
+					name, _ := fn["name"].(string)
+					args, _ := fn["arguments"].(string)
+					allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{ID: id, Name: name, RawArgs: args}, nil)
+					if allowed {
+						keptTCs = append(keptTCs, tc)
+					} else {
+						blockedAny = true
+						tcBlocked = true
+						if firstRule == "" {
+							firstRule = d.RuleID
+						}
+						notices = append(notices, formatBlockNotice(name, d))
+					}
 				}
-				id, _ := tc["id"].(string)
-				fn, _ := tc["function"].(map[string]any)
-				name, _ := fn["name"].(string)
-				args, _ := fn["arguments"].(string)
-				allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{ID: id, Name: name, RawArgs: args}, nil)
+				if tcBlocked {
+					if len(keptTCs) == 0 {
+						delete(msg, "tool_calls")
+					} else {
+						msg["tool_calls"] = keptTCs
+						hasRemainingCalls = true
+					}
+				} else {
+					hasRemainingCalls = true
+				}
+			}
+
+			if fc, ok := msg["function_call"].(map[string]any); ok && len(fc) > 0 {
+				name, _ := fc["name"].(string)
+				args, _ := fc["arguments"].(string)
+				allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{Name: name, RawArgs: args}, nil)
 				if allowed {
-					keptTCs = append(keptTCs, tc)
+					hasRemainingCalls = true
 				} else {
 					blockedAny = true
 					if firstRule == "" {
 						firstRule = d.RuleID
 					}
+					delete(msg, "function_call")
 					notices = append(notices, formatBlockNotice(name, d))
 				}
 			}
+
 			if len(notices) > 0 {
-				if len(keptTCs) == 0 {
-					delete(msg, "tool_calls")
+				if !hasRemainingCalls {
 					ch["finish_reason"] = "stop"
-				} else {
-					msg["tool_calls"] = keptTCs
 				}
 				existing, _ := msg["content"].(string)
 				if existing != "" {
@@ -1009,17 +1361,16 @@ func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context
 		var kept []any
 		for _, rawItem := range output {
 			item, ok := rawItem.(map[string]any)
-			if !ok || (item["type"] != "function_call" && item["type"] != "custom_tool_call") {
+			if !ok {
 				kept = append(kept, rawItem)
 				continue
 			}
-			id, _ := item["call_id"].(string)
-			name, _ := item["name"].(string)
-			args, _ := item["arguments"].(string)
-			if args == "" {
-				args, _ = item["input"].(string)
+			call, isTool := extractResponsesToolCall(item)
+			if !isTool {
+				kept = append(kept, rawItem)
+				continue
 			}
-			allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{ID: id, Name: name, RawArgs: args}, nil)
+			allowed, d := p.evalAndConfirm(ctx, sess, snap, call, nil)
 			if allowed {
 				kept = append(kept, item)
 			} else {
@@ -1033,7 +1384,7 @@ func (p *LLMProxy) handleJSONResponse(w http.ResponseWriter, ctx context.Context
 					"content": []any{
 						map[string]any{
 							"type": "output_text",
-							"text": formatBlockNotice(name, d),
+							"text": formatBlockNotice(call.Name, d),
 						},
 					},
 				})
@@ -1122,7 +1473,7 @@ func readSSEFrame(r *bufio.Reader) (sseFrame, error) {
 			}
 		}
 		if err != nil {
-			if rawBuf.Len() > 0 {
+			if errors.Is(err, io.EOF) && rawBuf.Len() > 0 {
 				return sseFrame{
 					event: eventName,
 					data:  strings.Join(dataLines, "\n"),
@@ -1142,6 +1493,11 @@ type bufferedAnthropicTool struct {
 	frames  []string
 }
 
+type openaiToolKey struct {
+	choiceIdx int
+	toolIdx   int // >= 0 for tool_calls[index]; -1 for legacy delta.function_call
+}
+
 type bufferedOpenAITool struct {
 	id      string
 	name    string
@@ -1150,20 +1506,28 @@ type bufferedOpenAITool struct {
 
 // handleSSEResponse streams prose immediately while buffering tool_use/tool_calls/function_call
 // blocks until complete, evaluating them with SSE keepalives during Hold & Ask.
-func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, reader *bufio.Reader, sess *taint.SessionState, snap *taint.Snapshot) {
-	for k, vals := range resp.Header {
-		lk := strings.ToLower(k)
-		if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
-			continue
-		}
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
+func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context, resp *http.Response, reader *bufio.Reader, decompCloser io.Closer, sess *taint.SessionState, snap *taint.Snapshot) {
 	flusher, _ := w.(http.Flusher)
+	headersWritten := false
+	ensureHeaders := func() {
+		if headersWritten {
+			return
+		}
+		headersWritten = true
+		for k, vals := range resp.Header {
+			lk := strings.ToLower(k)
+			if lk == "content-length" || lk == "transfer-encoding" || lk == "connection" {
+				continue
+			}
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+	}
 
 	writeRaw := func(s string) {
+		ensureHeaders()
 		_, _ = io.WriteString(w, s)
 		if flusher != nil {
 			flusher.Flush()
@@ -1177,25 +1541,53 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 	anthAllowedToolCount := 0
 	anthBlockedAny := false
 
-	openaiTools := make(map[int]*bufferedOpenAITool)
+	openaiTools := make(map[openaiToolKey]*bufferedOpenAITool)
+	openaiFinishedChoices := make(map[int]bool)
 	var openaiBufferedFrames []string
 
+	flushOpenAI := func() {
+		if len(openaiBufferedFrames) == 0 && len(openaiTools) == 0 {
+			return
+		}
+		p.flushOpenAITools(ctx, sess, snap, openaiTools, openaiBufferedFrames, writeRaw, keepalive)
+		openaiTools = make(map[openaiToolKey]*bufferedOpenAITool)
+		openaiFinishedChoices = make(map[int]bool)
+		openaiBufferedFrames = nil
+	}
+	allOpenAIChoicesFinished := func() bool {
+		if len(openaiTools) == 0 {
+			return false
+		}
+		for k := range openaiTools {
+			if !openaiFinishedChoices[k.choiceIdx] {
+				return false
+			}
+		}
+		return true
+	}
+
 	respTools := make(map[int]*bufferedAnthropicTool)
+	respApprovedIDs := make(map[string]struct{})
 	respBlockedIDs := make(map[string]struct{})
 	respBlockedNotices := make(map[string]string)
 
+	var streamErr error
 	for {
 		frame, err := readSSEFrame(reader)
 		if err != nil {
+			if !errors.Is(err, io.EOF) {
+				streamErr = err
+			}
 			break
 		}
-		if frame.data == "" || frame.data == "[DONE]" {
-			// Flush any pending OpenAI tool buffer before [DONE].
-			if len(openaiBufferedFrames) > 0 {
-				p.flushOpenAITools(ctx, sess, snap, openaiTools, openaiBufferedFrames, writeRaw, keepalive)
-				openaiTools = make(map[int]*bufferedOpenAITool)
-				openaiBufferedFrames = nil
-			}
+		// SSE comment keepalives (e.g. ": OPENROUTER PROCESSING\n\n") have empty data.
+		// Never flush or reset buffered tool calls on comment keepalives.
+		if frame.data == "" {
+			writeRaw(frame.raw)
+			continue
+		}
+		if frame.data == "[DONE]" {
+			flushOpenAI()
 			writeRaw(frame.raw)
 			continue
 		}
@@ -1287,26 +1679,32 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 		if strings.HasPrefix(evType, "response.output_item.") ||
 			strings.HasPrefix(evType, "response.function_call_arguments.") ||
 			strings.HasPrefix(evType, "response.custom_tool_call_input.") ||
+			strings.HasPrefix(evType, "response.mcp_call") ||
+			strings.HasPrefix(evType, "response.apply_patch_call") ||
+			strings.HasPrefix(evType, "response.local_shell_call") ||
+			strings.HasPrefix(evType, "response.shell_call") ||
 			evType == "response.completed" || evType == "response.incomplete" {
 			outIdx := intFromAny(payload["output_index"])
 			switch evType {
 			case "response.output_item.added":
-				if item, ok := payload["item"].(map[string]any); ok && (item["type"] == "function_call" || item["type"] == "custom_tool_call") {
-					id, _ := item["id"].(string)
-					if id == "" {
-						id, _ = item["call_id"].(string)
+				if item, ok := payload["item"].(map[string]any); ok {
+					if call, isTool := extractResponsesToolCall(item); isTool {
+						id, _ := item["id"].(string)
+						if id == "" {
+							id = call.ID
+						}
+						bt := &bufferedAnthropicTool{index: outIdx, id: id, name: call.Name, frames: []string{frame.raw}}
+						if call.RawArgs != "" {
+							bt.argsBuf.WriteString(call.RawArgs)
+						}
+						respTools[outIdx] = bt
+						continue
 					}
-					name, _ := item["name"].(string)
-					bt := &bufferedAnthropicTool{index: outIdx, id: id, name: name, frames: []string{frame.raw}}
-					if args, ok := item["arguments"].(string); ok && args != "" {
-						bt.argsBuf.WriteString(args)
-					} else if inp, ok := item["input"].(string); ok && inp != "" {
-						bt.argsBuf.WriteString(inp)
-					}
-					respTools[outIdx] = bt
-					continue
 				}
-			case "response.function_call_arguments.delta", "response.custom_tool_call_input.delta":
+			case "response.function_call_arguments.delta",
+				"response.custom_tool_call_input.delta",
+				"response.mcp_call_arguments.delta",
+				"response.apply_patch_call_operation_diff.delta":
 				if bt, ok := respTools[outIdx]; ok {
 					if delta, ok := payload["delta"].(string); ok {
 						bt.argsBuf.WriteString(delta)
@@ -1314,7 +1712,7 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 					bt.frames = append(bt.frames, frame.raw)
 					continue
 				}
-			case "response.function_call_arguments.done":
+			case "response.function_call_arguments.done", "response.mcp_call_arguments.done":
 				if bt, ok := respTools[outIdx]; ok {
 					if args, ok := payload["arguments"].(string); ok && args != "" {
 						bt.argsBuf.Reset()
@@ -1333,93 +1731,135 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 					continue
 				}
 			case "response.output_item.done":
-				if item, ok := payload["item"].(map[string]any); ok && (item["type"] == "function_call" || item["type"] == "custom_tool_call") {
-					id, _ := item["id"].(string)
-					if id == "" {
-						id, _ = item["call_id"].(string)
-					}
-					name, _ := item["name"].(string)
-					bt, ok := respTools[outIdx]
-					if !ok {
-						bt = &bufferedAnthropicTool{index: outIdx, id: id, name: name}
-					}
-					if bt.name == "" {
-						bt.name = name
-					}
-					if args, ok := item["arguments"].(string); ok && args != "" {
-						bt.argsBuf.Reset()
-						bt.argsBuf.WriteString(args)
-					} else if inp, ok := item["input"].(string); ok && inp != "" {
-						bt.argsBuf.Reset()
-						bt.argsBuf.WriteString(inp)
-					}
-					bt.frames = append(bt.frames, frame.raw)
-					delete(respTools, outIdx)
+				if item, ok := payload["item"].(map[string]any); ok {
+					if call, isTool := extractResponsesToolCall(item); isTool {
+						id, _ := item["id"].(string)
+						cid, _ := item["call_id"].(string)
+						primaryID := id
+						if primaryID == "" {
+							primaryID = cid
+						}
+						bt, ok := respTools[outIdx]
+						if !ok {
+							bt = &bufferedAnthropicTool{index: outIdx, id: primaryID, name: call.Name}
+						}
+						if call.Name != "" {
+							bt.name = call.Name
+						}
+						if call.RawArgs != "" {
+							bt.argsBuf.Reset()
+							bt.argsBuf.WriteString(call.RawArgs)
+						}
+						bt.frames = append(bt.frames, frame.raw)
+						delete(respTools, outIdx)
 
-					allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{
-						ID:      bt.id,
-						Name:    bt.name,
-						RawArgs: bt.argsBuf.String(),
-					}, keepalive)
-					if allowed {
-						if sess != nil {
+						allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{
+							ID:      bt.id,
+							Name:    bt.name,
+							RawArgs: bt.argsBuf.String(),
+						}, keepalive)
+						if allowed {
 							if id != "" {
-								sess.MarkCallApproved(id, bt.name, bt.argsBuf.String())
+								respApprovedIDs[id] = struct{}{}
 							}
-							if cid, _ := item["call_id"].(string); cid != "" {
-								sess.MarkCallApproved(cid, bt.name, bt.argsBuf.String())
+							if cid != "" {
+								respApprovedIDs[cid] = struct{}{}
 							}
+							if sess != nil {
+								if id != "" {
+									sess.MarkCallApproved(id, bt.name, bt.argsBuf.String())
+								}
+								if cid != "" {
+									sess.MarkCallApproved(cid, bt.name, bt.argsBuf.String())
+								}
+							}
+							for _, f := range bt.frames {
+								writeRaw(f)
+							}
+						} else {
+							noticeText := formatBlockNotice(bt.name, d)
+							if id != "" {
+								respBlockedIDs[id] = struct{}{}
+								respBlockedNotices[id] = noticeText
+							}
+							if cid != "" {
+								respBlockedIDs[cid] = struct{}{}
+								respBlockedNotices[cid] = noticeText
+							}
+							emitSyntheticResponsesMessage(writeRaw, bt.index, "torii_block_"+primaryID, noticeText)
 						}
-						for _, f := range bt.frames {
-							writeRaw(f)
-						}
-					} else {
-						noticeText := formatBlockNotice(bt.name, d)
-						if id != "" {
-							respBlockedIDs[id] = struct{}{}
-							respBlockedNotices[id] = noticeText
-						}
-						if cid, _ := item["call_id"].(string); cid != "" {
-							respBlockedIDs[cid] = struct{}{}
-							respBlockedNotices[cid] = noticeText
-						}
-						emitSyntheticResponsesMessage(writeRaw, bt.index, "torii_block_"+id, noticeText)
+						continue
 					}
-					continue
 				}
 			case "response.completed", "response.incomplete":
-				if len(respBlockedIDs) > 0 {
-					if respObj, ok := payload["response"].(map[string]any); ok {
-						if outArr, ok := respObj["output"].([]any); ok {
-							kept := make([]any, 0, len(outArr))
-							for _, rawItem := range outArr {
-								it, ok := rawItem.(map[string]any)
-								if !ok {
-									kept = append(kept, rawItem)
-									continue
-								}
-								itID, _ := it["id"].(string)
-								callID, _ := it["call_id"].(string)
-								_, b1 := respBlockedIDs[itID]
-								_, b2 := respBlockedIDs[callID]
-								if b1 || b2 {
-									noticeText := respBlockedNotices[itID]
-									if noticeText == "" {
-										noticeText = "[torii blocked tool_use]"
-									}
-									kept = append(kept, map[string]any{
-										"id":     "torii_block_" + itID,
-										"type":   "message",
-										"role":   "assistant",
-										"status": "completed",
-										"content": []any{
-											map[string]any{"type": "output_text", "text": noticeText},
-										},
-									})
-									continue
-								}
+				if respObj, ok := payload["response"].(map[string]any); ok {
+					if outArr, ok := respObj["output"].([]any); ok {
+						modified := false
+						kept := make([]any, 0, len(outArr))
+						for _, rawItem := range outArr {
+							it, ok := rawItem.(map[string]any)
+							if !ok {
 								kept = append(kept, rawItem)
+								continue
 							}
+							itID, _ := it["id"].(string)
+							callID, _ := it["call_id"].(string)
+							_, b1 := respBlockedIDs[itID]
+							_, b2 := respBlockedIDs[callID]
+							if b1 || b2 {
+								modified = true
+								noticeText := respBlockedNotices[itID]
+								if noticeText == "" {
+									noticeText = respBlockedNotices[callID]
+								}
+								if noticeText == "" {
+									noticeText = "[torii blocked tool_use]"
+								}
+								blockID := itID
+								if blockID == "" {
+									blockID = callID
+								}
+								kept = append(kept, map[string]any{
+									"id":     "torii_block_" + blockID,
+									"type":   "message",
+									"role":   "assistant",
+									"status": "completed",
+									"content": []any{
+										map[string]any{"type": "output_text", "text": noticeText},
+									},
+								})
+								continue
+							}
+							// Defense in depth: evaluate any tool item in response.completed that
+							// was not already approved in response.output_item.done.
+							if call, isTool := extractResponsesToolCall(it); isTool {
+								_, a1 := respApprovedIDs[itID]
+								_, a2 := respApprovedIDs[callID]
+								if !a1 && !a2 {
+									allowed, d := p.evalAndConfirm(ctx, sess, snap, call, keepalive)
+									if !allowed {
+										modified = true
+										noticeText := formatBlockNotice(call.Name, d)
+										blockID := itID
+										if blockID == "" {
+											blockID = callID
+										}
+										kept = append(kept, map[string]any{
+											"id":     "torii_block_" + blockID,
+											"type":   "message",
+											"role":   "assistant",
+											"status": "completed",
+											"content": []any{
+												map[string]any{"type": "output_text", "text": noticeText},
+											},
+										})
+										continue
+									}
+								}
+							}
+							kept = append(kept, rawItem)
+						}
+						if modified {
 							respObj["output"] = kept
 							if b, err := json.Marshal(payload); err == nil {
 								writeRaw(fmt.Sprintf("event: %s\ndata: %s\n\n", evType, string(b)))
@@ -1428,26 +1868,43 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 						}
 					}
 				}
+			default:
+				// Buffer auxiliary streaming sub-events for active tool items until output_item.done.
+				if bt, ok := respTools[outIdx]; ok {
+					bt.frames = append(bt.frames, frame.raw)
+					continue
+				}
 			}
 			writeRaw(frame.raw)
 			continue
 		}
 
-		// --- OpenAI Chat Completions SSE ---
+		// --- OpenAI Chat Completions SSE (all choices[], tool_calls + legacy function_call) ---
 		if choices, ok := payload["choices"].([]any); ok && len(choices) > 0 {
-			if ch, ok := choices[0].(map[string]any); ok {
+			hasToolDelta := false
+			hasFinishedChoice := false
+			for ci, rawCh := range choices {
+				ch, ok := rawCh.(map[string]any)
+				if !ok {
+					continue
+				}
+				chIdx := ci
+				if _, hasIdx := ch["index"]; hasIdx {
+					chIdx = intFromAny(ch["index"])
+				}
 				delta, _ := ch["delta"].(map[string]any)
 				if tcs, ok := delta["tool_calls"].([]any); ok && len(tcs) > 0 {
+					hasToolDelta = true
 					for _, rawTC := range tcs {
 						tc, ok := rawTC.(map[string]any)
 						if !ok {
 							continue
 						}
-						idx := intFromAny(tc["index"])
-						bt, exists := openaiTools[idx]
+						key := openaiToolKey{choiceIdx: chIdx, toolIdx: intFromAny(tc["index"])}
+						bt, exists := openaiTools[key]
 						if !exists {
 							bt = &bufferedOpenAITool{}
-							openaiTools[idx] = bt
+							openaiTools[key] = bt
 						}
 						if id, ok := tc["id"].(string); ok && id != "" {
 							bt.id = id
@@ -1461,16 +1918,40 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 							}
 						}
 					}
-					openaiBufferedFrames = append(openaiBufferedFrames, frame.raw)
-					continue
 				}
-				if fr, _ := ch["finish_reason"].(string); fr == "tool_calls" && len(openaiBufferedFrames) > 0 {
-					openaiBufferedFrames = append(openaiBufferedFrames, frame.raw)
-					p.flushOpenAITools(ctx, sess, snap, openaiTools, openaiBufferedFrames, writeRaw, keepalive)
-					openaiTools = make(map[int]*bufferedOpenAITool)
-					openaiBufferedFrames = nil
-					continue
+				if fc, ok := delta["function_call"].(map[string]any); ok && len(fc) > 0 {
+					hasToolDelta = true
+					key := openaiToolKey{choiceIdx: chIdx, toolIdx: -1}
+					bt, exists := openaiTools[key]
+					if !exists {
+						bt = &bufferedOpenAITool{}
+						openaiTools[key] = bt
+					}
+					if name, ok := fc["name"].(string); ok && name != "" {
+						bt.name = name
+					}
+					if args, ok := fc["arguments"].(string); ok && args != "" {
+						bt.argsBuf.WriteString(args)
+					}
 				}
+				if fr, _ := ch["finish_reason"].(string); fr != "" {
+					openaiFinishedChoices[chIdx] = true
+					hasFinishedChoice = true
+				}
+			}
+			if hasToolDelta {
+				openaiBufferedFrames = append(openaiBufferedFrames, frame.raw)
+				if hasFinishedChoice && allOpenAIChoicesFinished() {
+					flushOpenAI()
+				}
+				continue
+			}
+			if hasFinishedChoice && len(openaiBufferedFrames) > 0 {
+				openaiBufferedFrames = append(openaiBufferedFrames, frame.raw)
+				if allOpenAIChoicesFinished() {
+					flushOpenAI()
+				}
+				continue
 			}
 		}
 
@@ -1488,6 +1969,25 @@ func (p *LLMProxy) handleSSEResponse(w http.ResponseWriter, ctx context.Context,
 
 		writeRaw(frame.raw)
 	}
+
+	if streamErr == nil && decompCloser != nil {
+		if cerr := decompCloser.Close(); cerr != nil {
+			streamErr = cerr
+		}
+	}
+	if streamErr != nil {
+		if !headersWritten {
+			http.Error(w, fmt.Sprintf("[torii] upstream SSE stream error: %v", streamErr), http.StatusBadGateway)
+			return
+		}
+		if p.Verbose {
+			p.Logger.Printf("[torii sse] stream aborted fail-closed: %v", streamErr)
+		}
+		return
+	}
+	// Clean EOF: flush any buffered OpenAI tool calls even if [DONE] was omitted.
+	flushOpenAI()
+	ensureHeaders()
 }
 
 // filterGeminiCandidates inspects Gemini / Cloud Code v1internal candidates[].content.parts[]
@@ -1569,14 +2069,27 @@ func (p *LLMProxy) flushOpenAITools(
 	ctx context.Context,
 	sess *taint.SessionState,
 	snap *taint.Snapshot,
-	tools map[int]*bufferedOpenAITool,
+	tools map[openaiToolKey]*bufferedOpenAITool,
 	frames []string,
 	writeRaw func(string),
 	keepalive func(),
 ) {
+	keys := make([]openaiToolKey, 0, len(tools))
+	for k := range tools {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].choiceIdx != keys[j].choiceIdx {
+			return keys[i].choiceIdx < keys[j].choiceIdx
+		}
+		return keys[i].toolIdx < keys[j].toolIdx
+	})
+
 	allAllowed := true
-	var notices []string
-	for _, bt := range tools {
+	noticesByChoice := make(map[int][]string)
+	var blockedChoiceOrder []int
+	for _, k := range keys {
+		bt := tools[k]
 		allowed, d := p.evalAndConfirm(ctx, sess, snap, taint.ToolCall{
 			ID:      bt.id,
 			Name:    bt.name,
@@ -1584,7 +2097,10 @@ func (p *LLMProxy) flushOpenAITools(
 		}, keepalive)
 		if !allowed {
 			allAllowed = false
-			notices = append(notices, formatBlockNotice(bt.name, d))
+			if _, seen := noticesByChoice[k.choiceIdx]; !seen {
+				blockedChoiceOrder = append(blockedChoiceOrder, k.choiceIdx)
+			}
+			noticesByChoice[k.choiceIdx] = append(noticesByChoice[k.choiceIdx], formatBlockNotice(bt.name, d))
 		}
 	}
 	if allAllowed {
@@ -1593,15 +2109,17 @@ func (p *LLMProxy) flushOpenAITools(
 		}
 		return
 	}
+	choices := make([]any, 0, len(blockedChoiceOrder))
+	for _, chIdx := range blockedChoiceOrder {
+		choices = append(choices, map[string]any{
+			"index":         chIdx,
+			"delta":         map[string]any{"role": "assistant", "content": strings.Join(noticesByChoice[chIdx], "\n")},
+			"finish_reason": "stop",
+		})
+	}
 	chunk, _ := json.Marshal(map[string]any{
-		"object": "chat.completion.chunk",
-		"choices": []any{
-			map[string]any{
-				"index":         0,
-				"delta":         map[string]any{"role": "assistant", "content": strings.Join(notices, "\n")},
-				"finish_reason": "stop",
-			},
-		},
+		"object":  "chat.completion.chunk",
+		"choices": choices,
 	})
 	writeRaw("data: " + string(chunk) + "\n\n")
 }

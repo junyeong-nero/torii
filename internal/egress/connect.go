@@ -31,6 +31,32 @@ type ConnectProxy struct {
 	Logger               *log.Logger
 	Verbose              bool
 	Dial                 func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	transportOnce sync.Once
+	transport     *http.Transport
+}
+
+func (p *ConnectProxy) dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	if p.Dial != nil {
+		return p.Dial(ctx, network, addr)
+	}
+	var d net.Dialer
+	return d.DialContext(ctx, network, addr)
+}
+
+func (p *ConnectProxy) httpTransport() *http.Transport {
+	p.transportOnce.Do(func() {
+		p.transport = &http.Transport{
+			DialContext:           p.dialContext,
+			ForceAttemptHTTP2:     false,
+			MaxIdleConns:          100,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			DisableCompression:    true,
+		}
+	})
+	return p.transport
 }
 
 func (p *ConnectProxy) notify(level, msg string) {
@@ -85,9 +111,12 @@ func (p *ConnectProxy) resolveSession(r *http.Request) (string, *taint.SessionSt
 func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sid, sess := p.resolveSession(r)
 
-	target := r.Host
-	if target == "" && r.URL != nil {
-		target = r.URL.Host
+	target := ""
+	if r.URL != nil {
+		target = strings.TrimSpace(r.URL.Host)
+	}
+	if target == "" {
+		target = strings.TrimSpace(r.Host)
 	}
 	if target == "" {
 		http.Error(w, "[torii] missing target host", http.StatusBadRequest)
@@ -114,7 +143,7 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				p.handleConnect(w, r, target)
 				return
 			}
-			p.handlePlainHTTP(w, r)
+			p.handlePlainHTTP(w, r, target)
 			return
 		}
 		if decision.Action == policy.ActionBlock {
@@ -180,7 +209,7 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleConnect(w, r, target)
 		return
 	}
-	p.handlePlainHTTP(w, r)
+	p.handlePlainHTTP(w, r, target)
 }
 
 func (p *ConnectProxy) reject(w http.ResponseWriter, target string, d policy.Decision) {
@@ -192,13 +221,22 @@ func (p *ConnectProxy) reject(w http.ResponseWriter, target string, d policy.Dec
 	http.Error(w, fmt.Sprintf("[torii] blocked outbound connection to %s (%s): %s", target, d.RuleID, d.Reason), http.StatusForbidden)
 }
 
-func (p *ConnectProxy) handleConnect(w http.ResponseWriter, r *http.Request, target string) {
-	if !strings.Contains(target, ":") {
-		target += ":443"
+func ensureConnectPort(target string) string {
+	if host, port, err := net.SplitHostPort(target); err == nil {
+		if port == "" {
+			return net.JoinHostPort(host, "443")
+		}
+		return net.JoinHostPort(host, port)
 	}
-	upstream, err := p.Dial(r.Context(), "tcp", target)
+	host := strings.TrimPrefix(strings.TrimSuffix(target, "]"), "[")
+	return net.JoinHostPort(host, "443")
+}
+
+func (p *ConnectProxy) handleConnect(w http.ResponseWriter, r *http.Request, target string) {
+	dialTarget := ensureConnectPort(target)
+	upstream, err := p.dialContext(r.Context(), "tcp", dialTarget)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("[torii] dial %s failed: %v", target, err), http.StatusBadGateway)
+		http.Error(w, fmt.Sprintf("[torii] dial %s failed: %v", dialTarget, err), http.StatusBadGateway)
 		return
 	}
 
@@ -244,24 +282,52 @@ func (p *ConnectProxy) handleConnect(w http.ResponseWriter, r *http.Request, tar
 	upstream.Close()
 }
 
-func (p *ConnectProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request) {
+var hopByHopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
+func stripHopByHopHeaders(h http.Header) {
+	for _, connVal := range h.Values("Connection") {
+		for _, field := range strings.Split(connVal, ",") {
+			if name := strings.TrimSpace(field); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, k := range hopByHopHeaders {
+		h.Del(k)
+	}
+	h.Del("X-Torii-Session")
+}
+
+func (p *ConnectProxy) handlePlainHTTP(w http.ResponseWriter, r *http.Request, target string) {
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
-	outReq.Header.Del("X-Torii-Session")
+	stripHopByHopHeaders(outReq.Header)
 	if outReq.URL.Scheme == "" {
 		outReq.URL.Scheme = "http"
 	}
-	if outReq.URL.Host == "" {
-		outReq.URL.Host = r.Host
-	}
-	transport := &http.Transport{DialContext: p.Dial}
-	resp, err := transport.RoundTrip(outReq)
+	outReq.URL.Host = target
+	outReq.Host = target
+
+	resp, err := p.httpTransport().RoundTrip(outReq)
 	if err != nil {
 		http.Error(w, fmt.Sprintf("[torii] forward failed: %v", err), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	for k, vals := range resp.Header {
+
+	respHdr := resp.Header.Clone()
+	stripHopByHopHeaders(respHdr)
+	for k, vals := range respHdr {
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}

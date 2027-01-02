@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/junyeong-nero/torii/internal/approval"
 	"github.com/junyeong-nero/torii/internal/egress"
@@ -27,6 +28,8 @@ import (
 
 // Set at build time via -ldflags "-X main.version=v0.1.0".
 var version = "dev"
+
+const serverReadHeaderTimeout = 15 * time.Second
 
 func main() {
 	if len(os.Args) < 2 {
@@ -214,8 +217,8 @@ func runServe(args []string) error {
 		defer unregister()
 	}
 
-	llmSrv := &http.Server{Handler: lp}
-	egressSrv := &http.Server{Handler: ep}
+	llmSrv := &http.Server{Handler: lp, ReadHeaderTimeout: serverReadHeaderTimeout}
+	egressSrv := &http.Server{Handler: ep, ReadHeaderTimeout: serverReadHeaderTimeout}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -397,8 +400,8 @@ func launchChild(kind, bin string, args []string, upstream string, headless, ver
 		defer unregister()
 	}
 
-	llmSrv := &http.Server{Handler: lp}
-	egressSrv := &http.Server{Handler: ep}
+	llmSrv := &http.Server{Handler: lp, ReadHeaderTimeout: serverReadHeaderTimeout}
+	egressSrv := &http.Server{Handler: ep, ReadHeaderTimeout: serverReadHeaderTimeout}
 	go func() { _ = llmSrv.Serve(llmLn) }()
 	go func() { _ = egressSrv.Serve(egressLn) }()
 	defer llmSrv.Close()
